@@ -6,6 +6,7 @@
 #include <functional>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -467,10 +468,69 @@ struct Safetensors {
                 return false;
             }
 
+            if (unstackExperts(name, info, width)) continue;
+
             index.emplace(name, entries.size());
             entries.emplace_back(name, info);
         }
 
+        return true;
+    }
+
+
+    /*
+        unstackExperts(name, info, width):
+        - a bank of experts stored as ONE tensor per projection - gate_up_proj
+          [E, 2M, H] and down_proj [E, H, M], as transformers keeps them and as
+          Qwen4's checkpoint ships them - is entered as the per-expert matrices
+          the rest of the loader already understands: mlp.experts.{e}.gate_proj
+          .weight [M, H], .up_proj.weight [M, H] and .down_proj.weight [H, M].
+        - nothing is copied. Each expert's slice of a row-major [E, R, C]
+          tensor is one contiguous run of bytes, and gate and up are its first
+          and second halves, so each new entry is just a narrower byte range
+          of the same payload. Every path that reads an entry by its offsets -
+          streaming quantisation, the bfloat16 views, widening - then handles
+          them unchanged, and a 3-D tensor never reaches the quantiser, which
+          only cuts matrices and would otherwise widen every expert to float.
+        - returns false for anything that is not a stacked expert bank
+    */
+    bool unstackExperts(const std::string& name, const TensorInfo& info, size_t width) {
+        static const std::string GATE_UP = "mlp.experts.gate_up_proj";
+        static const std::string DOWN    = "mlp.experts.down_proj";
+        const auto endsWith = [&](const std::string& tail) {
+            return name.size() >= tail.size()
+                && name.compare(name.size() - tail.size(), tail.size(), tail) == 0;
+        };
+
+        const bool gateUp = endsWith(GATE_UP);
+        if (info.shape.size() != 3 || (!gateUp && !endsWith(DOWN))) return false;
+
+        const std::string base = name.substr(0, name.size() - (gateUp ? GATE_UP : DOWN).size())
+                               + "mlp.experts.";
+        const size_t experts = info.shape[0], rows = info.shape[1], cols = info.shape[2];
+        const size_t perExpert = rows * cols * width;
+
+        const auto add = [&](const std::string& entry, size_t r, size_t begin) {
+            TensorInfo part;
+            part.dtype = info.dtype;
+            part.shape = {r, cols};
+            part.begin = begin;
+            part.end   = begin + r * cols * width;
+            index.emplace(entry, entries.size());
+            entries.emplace_back(entry, part);
+        };
+
+        for (size_t e = 0; e < experts; ++e) {
+            const size_t at = info.begin + e * perExpert;
+            const std::string prefix = base + std::to_string(e) + ".";
+            if (gateUp) {
+                const size_t half = rows / 2;
+                add(prefix + "gate_proj.weight", half, at);
+                add(prefix + "up_proj.weight",   half, at + half * cols * width);
+            } else {
+                add(prefix + "down_proj.weight", rows, at);
+            }
+        }
         return true;
     }
 
@@ -863,6 +923,83 @@ struct ModelWeights {
     std::vector<std::string>                    skipPrefixes;
 
     /*
+        Tensors whose names contain any of these stay on disk: their bytes
+        are never read at load, and rows are fetched from the file one at a
+        time as they are wanted (readRow). It is for a table far bigger than
+        what any one token touches - Qwen4's hashed n-gram embedding is 41GB
+        of bfloat16, of which each token reads sixteen rows of 128 values.
+        Loading it would cost more than the rest of the model, and
+        quantising would widen it to float on the way. Left in the file, the
+        operating system's page cache keeps the rows actually used.
+
+        Set before load().
+    */
+    std::vector<std::string>                    diskPatterns;
+
+    struct DiskTensor {
+        size_t     file   = 0;          // into diskFiles
+        size_t     offset = 0;          // of the first byte, from the start of the file
+        TensorInfo info;
+    };
+    std::vector<fs::path>                       diskFiles;
+    std::unordered_map<std::string, DiskTensor> onDisk;
+
+    bool keptOnDisk(const std::string& name) const {
+        for (const std::string& p : diskPatterns)
+            if (name.find(p) != std::string::npos) return true;
+        return false;
+    }
+
+    const DiskTensor* diskTensor(const std::string& name) const {
+        const auto it = onDisk.find(name);
+        return it == onDisk.end() ? nullptr : &it->second;
+    }
+
+    /*
+        readRow(tensor, row, out):
+        - one row of a 2-D tensor kept on disk, widened to float. A file
+          handle per shard stays open; the lock makes it safe to call from
+          the thread pool, and costs nothing next to the read itself
+    */
+    bool readRow(const DiskTensor& t, size_t row, float* out) const {
+        if (t.info.shape.size() != 2 || row >= t.info.shape[0]) return false;
+        const size_t cols  = t.info.shape[1];
+        const size_t width = t.info.dtype == "F32" ? 4 : 2;
+
+        DiskReaders& d = *diskReaders;
+        std::lock_guard<std::mutex> lock(d.lock);
+        if (d.streams.size() < diskFiles.size()) d.streams.resize(diskFiles.size());
+        std::unique_ptr<std::ifstream>& in = d.streams[t.file];
+        if (!in) {
+            in = std::make_unique<std::ifstream>(diskFiles[t.file], std::ios::binary);
+            if (!*in) { in.reset(); return false; }
+        }
+
+        d.buffer.resize(cols * width);
+        in->clear();
+        in->seekg(static_cast<std::streamoff>(t.offset + row * cols * width), std::ios::beg);
+        in->read(d.buffer.data(), static_cast<std::streamsize>(cols * width));
+        if (static_cast<size_t>(in->gcount()) != cols * width) return false;
+
+        if (width == 4) {
+            std::memcpy(out, d.buffer.data(), cols * 4);
+        } else {
+            const uint16_t* v = reinterpret_cast<const uint16_t*>(d.buffer.data());
+            for (size_t i = 0; i < cols; ++i)
+                out[i] = std::bit_cast<float>(static_cast<uint32_t>(v[i]) << 16);
+        }
+        return true;
+    }
+
+    /* the open handles, behind a pointer so ModelWeights stays copyable */
+    struct DiskReaders {
+        std::mutex                                  lock;
+        std::vector<std::unique_ptr<std::ifstream>> streams;
+        std::string                                 buffer;
+    };
+    std::shared_ptr<DiskReaders>                diskReaders = std::make_shared<DiskReaders>();
+
+    /*
         When set, no payload is read at all: the headers give every tensor's
         name and shape and this supplies the values. Loading an 80B topology
         then costs 41 header reads rather than 151GB, which is what makes it
@@ -956,6 +1093,9 @@ struct ModelWeights {
         quantized.clear();
         fp8.clear();
         blockScales.clear();
+        onDisk.clear();
+        diskFiles.clear();
+        diskReaders = std::make_shared<DiskReaders>();
         widen = widenToFloat;
         quantType = quantise;
 
@@ -1013,7 +1153,9 @@ struct ModelWeights {
             const bool opened = stream
                 ? shards[i].loadHeader(directory / files[i])
                 : shards[i].load(directory / files[i], onProgress, done, grandTotal,
-                                 [this](const std::string& name) { return skipped(name); });
+                                 [this](const std::string& name) {
+                                     return skipped(name) || keptOnDisk(name);
+                                 });
 
             if (!opened) {
                 error = files[i] + ": " + shards[i].error;
@@ -1037,6 +1179,19 @@ struct ModelWeights {
 
                 Slot slot;
                 slot.shard = i;
+
+                /* left in the file: note where, read rows later */
+                if (keptOnDisk(e.first)) {
+                    if (diskFiles.empty() || diskFiles.back() != directory / files[i])
+                        diskFiles.push_back(directory / files[i]);
+                    DiskTensor d;
+                    d.file   = diskFiles.size() - 1;
+                    d.offset = shards[i].payloadBegin + e.second.begin;
+                    d.info   = e.second;
+                    onDisk.emplace(e.first, d);
+                    slots.emplace(e.first, slot);
+                    continue;
+                }
 
                 if (synthesise || perturb) {
                     const uint8_t* source = nullptr;
@@ -1237,6 +1392,10 @@ struct ModelWeights {
         const Slot* s = slot(name);
         if (!s) return Tensor<float>();
         if (s->tensorAt != NONE) return tensors[s->tensorAt].second;
+
+        /* never read, so there is nothing in memory to hand out: rows of
+           it come from readRow */
+        if (onDisk.count(name)) return Tensor<float>();
 
         // not widened at load time, so convert this one on demand
         return shards[s->shard].tensor(name);
@@ -1469,7 +1628,8 @@ struct ModelWeights {
     };
 
     static Plan plan(const fs::path& directory, quant::Type type,
-                     const std::vector<std::string>& skipPrefixes = {}) {
+                     const std::vector<std::string>& skipPrefixes = {},
+                     const std::vector<std::string>& diskPatterns = {}) {
         Plan out;
         const std::vector<std::string> files = shardFiles(directory);
         if (files.empty()) {
@@ -1496,6 +1656,12 @@ struct ModelWeights {
                 if (skip) continue;
 
                 ++out.tensorCount;
+
+                /* kept in the file, so it costs no memory at all */
+                bool disk = false;
+                for (const std::string& p : diskPatterns)
+                    if (e.first.find(p) != std::string::npos) { disk = true; break; }
+                if (disk) continue;
 
                 if (worthQuantizing(e.first, e.second)) {
                     quant::QuantTensor shape;

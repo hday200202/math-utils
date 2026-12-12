@@ -48,7 +48,9 @@
     Gated DeltaNet and mixture-of-experts for qwen3_5 / qwen3_next / qwen3_moe,
     and for glm5_next (GLM-5.3-Flash) Kimi Delta Attention, multi-head latent
     attention with a sparse indexer, and hyper-connections that widen the
-    residual stream into several.
+    residual stream into several. qwen4_moe (Qwen4-35B-A3B) adds its own
+    low-rank kind of those, a per-layer hashed n-gram embedding whose table
+    stays on disk, and an indexer in front of ordinary attention.
 
     NOT covered: state-space blocks, and multimodal towers - a multimodal
     checkpoint loads as its text model, with the vision weights read past.
@@ -135,6 +137,20 @@ struct NameMap {
     /* hyper-connections, one set in front of each half of a layer */
     std::string hcAttnFn, hcAttnBase, hcAttnScale;
     std::string hcFfnFn, hcFfnBase, hcFfnScale;
+
+    /* Qwen4's gated residuals: the low-rank kind of hyper-connection. The
+       model-level mixer that ends the stack has no {L} and no inject */
+    std::string grAttnNorm, grAttnDown, grAttnUp, grAttnInject;
+    std::string grFfnNorm,  grFfnDown,  grFfnUp,  grFfnInject;
+    std::string grMixNorm,  grMixDown,  grMixUp;
+
+    /* Qwen4's per-layer embedding: a hashed n-gram table, sharded with {E}
+       or whole, and what turns its rows into an update for every stream */
+    std::string pleShard, pleTable;
+    std::string pleKey, pleValue, pleNormKey, pleNormQuery, pleNormConv, pleConv;
+
+    /* Qwen4's query-selective attention indexer, on its attention layers */
+    std::string qsaQK, qsaQNorm, qsaKNorm;
 };
 
 
@@ -210,6 +226,9 @@ struct ArchSpec {
 
     /* branches of the checkpoint to read past entirely */
     std::vector<std::string> skipPrefixes;
+
+    /* tensors left in the file and read a row at a time (ModelWeights::diskPatterns) */
+    std::vector<std::string> diskPatterns;
 
     ConfigKeys   keys;
     NameMap      names;
@@ -380,6 +399,80 @@ inline ArchSpec qwen3NextSpec() {
     s.names.up.clear();
     s.names.down.clear();
 
+    return s;
+}
+
+/*
+    qwen4MoeSpec(type):
+    - Qwen4-35B-A3B. Qwen3.5's hybrid of Gated DeltaNet and gated attention,
+      and Qwen3-Next's bank of experts with a gated shared expert, plus three
+      things neither has:
+        * the residual is four streams wide, and "gated residuals" - a
+          low-rank cousin of GLM's hyper-connections - collapse them into a
+          block's input and inject its output back. Their per-stream norm is
+          the only norm there is: no input, post-attention or final norm.
+        * one layer adds a per-layer embedding: hashed 2- and 3-grams of the
+          token ids looked up in a table of 160 million rows. That table is
+          most of the 35B parameters, and each token reads 16 of its rows, so
+          it is left on disk and read a row at a time.
+        * attention past a 2048-token budget sees only the groups of keys an
+          indexer scores highest. Below the budget it is ordinary attention.
+    - the experts arrive stacked, gate_up_proj [E, 2M, H]; the shard reader
+      enters them as the per-expert matrices named here
+    - the text tower sits under model.language_model.; the vision tower and
+      the speculative-decoding head are read past
+*/
+inline ArchSpec qwen4MoeSpec(const std::string& type) {
+    ArchSpec s = qwen35Spec(type);
+    s.mlp = MLPKind::MoE;
+    s.prefixCandidates = {"model.language_model.", "model."};
+    s.skipPrefixes = {"mtp.", "model.visual.", "visual."};
+    s.diskPatterns = {"ngram_embedding."};
+
+    s.names.inputNorm.clear();
+    s.names.postAttnNorm.clear();
+    s.names.finalNorm.clear();
+
+    s.names.router      = "model.layers.{L}.mlp.gate.weight";
+    s.names.expertGate  = "model.layers.{L}.mlp.experts.{E}.gate_proj.weight";
+    s.names.expertUp    = "model.layers.{L}.mlp.experts.{E}.up_proj.weight";
+    s.names.expertDown  = "model.layers.{L}.mlp.experts.{E}.down_proj.weight";
+    s.names.sharedGate  = "model.layers.{L}.mlp.shared_expert.gate_proj.weight";
+    s.names.sharedUp    = "model.layers.{L}.mlp.shared_expert.up_proj.weight";
+    s.names.sharedDown  = "model.layers.{L}.mlp.shared_expert.down_proj.weight";
+    s.names.sharedScale = "model.layers.{L}.mlp.shared_expert_gate.weight";
+    s.names.gate.clear();
+    s.names.up.clear();
+    s.names.down.clear();
+
+    const std::string A = "model.layers.{L}.attn_hyper_connection.";
+    const std::string F = "model.layers.{L}.mlp_hyper_connection.";
+    const std::string M = "model.hyper_connection_mixer.";
+    s.names.grAttnNorm   = A + "hc_norm.weight";
+    s.names.grAttnDown   = A + "input_mix_weight_down.weight";
+    s.names.grAttnUp     = A + "input_mix_weight_up.weight";
+    s.names.grAttnInject = A + "block_inject_weight.weight";
+    s.names.grFfnNorm    = F + "hc_norm.weight";
+    s.names.grFfnDown    = F + "input_mix_weight_down.weight";
+    s.names.grFfnUp      = F + "input_mix_weight_up.weight";
+    s.names.grFfnInject  = F + "block_inject_weight.weight";
+    s.names.grMixNorm    = M + "hc_norm.weight";
+    s.names.grMixDown    = M + "input_mix_weight_down.weight";
+    s.names.grMixUp      = M + "input_mix_weight_up.weight";
+
+    const std::string P = "model.layers.{L}.ple.";
+    s.names.pleShard     = P + "ple_embedding.ngram_embedding.shard_{E}.weight";
+    s.names.pleTable     = P + "ple_embedding.ngram_embedding.weight";
+    s.names.pleKey       = P + "key_proj.weight";
+    s.names.pleValue     = P + "value_proj.weight";
+    s.names.pleNormKey   = P + "norm_key.weight";
+    s.names.pleNormQuery = P + "norm_query.weight";
+    s.names.pleNormConv  = P + "norm_conv.weight";
+    s.names.pleConv      = P + "conv1d.weight";
+
+    s.names.qsaQK    = "model.layers.{L}.self_attn.indexer.index_qk_proj.weight";
+    s.names.qsaQNorm = "model.layers.{L}.self_attn.indexer.q_layernorm.weight";
+    s.names.qsaKNorm = "model.layers.{L}.self_attn.indexer.k_layernorm.weight";
     return s;
 }
 
@@ -555,6 +648,8 @@ inline const std::vector<ArchSpec>& specRegistry() {
         qwen35Spec("qwen3_5_text"),
         qwen3NextSpec(),
         qwen3MoeSpec(),
+        qwen4MoeSpec("qwen4_moe"),
+        qwen4MoeSpec("qwen4_moe_text"),
         glm5NextSpec("glm5_next"),
         glm5NextSpec("glm5_next_text"),
     };
@@ -670,6 +765,43 @@ struct LocalConfig {
     /* hyper-connections: how many residual streams, 1 meaning the usual one */
     size_t hcMult = 1, hcIters = 20;
     float  hcEps = 1e-6f;
+
+    /*
+        Qwen4's gated residuals in place of GLM's: hcRank is the width of the
+        bottleneck the stream gates are computed through, and zero means the
+        streams are GLM's Sinkhorn-mixed kind instead
+    */
+    size_t hcRank = 0;
+
+    /* the gate on a Gated DeltaNet layer's output norm: SiLU in Qwen3.5,
+       a sigmoid in Qwen4 */
+    bool   linGateSigmoid = false;
+
+    /*
+        Qwen4's per-layer embedding. pleIndex says, per layer, which entry of
+        ple_layer_ids it is (-1 for none) - that index also seeds the hashes
+        and picks the table sizes. Each token's 2- and 3-grams are hashed
+        into headsPerNgram tables apiece, of ngramVocabBase-odd rows each
+    */
+    std::vector<int> pleIndex;
+    size_t pleDim = 0, pleConvKernel = 0;
+    size_t ngramSize = 0, headsPerNgram = 0, ngramVocabBase = 0, ngramDivisor = 1;
+    uint64_t ngramSeed = 1234;
+    size_t eosToken = 0;
+
+    size_t ngramHeads() const { return ngramSize > 1 ? (ngramSize - 1) * headsPerNgram : 0; }
+    bool   hasPLE() const {
+        for (int i : pleIndex) if (i >= 0) return true;
+        return false;
+    }
+
+    /*
+        Qwen4's query-selective attention: keys pooled qsaCompress at a time
+        and scored by a small multi-head indexer; once more than qsaBudget
+        keys are complete, a query sees only the best qsaBudget of them plus
+        the pool still filling
+    */
+    size_t qsaHeads = 0, qsaKVHeads = 0, qsaHeadDim = 0, qsaBudget = 0, qsaCompress = 1;
 
     std::vector<MixerKind> mixers;      // one per layer
 
@@ -808,6 +940,43 @@ struct LocalConfig {
         hcIters = std::max<size_t>(1, c["hc_sinkhorn_iters"].asSize(20));
         hcEps   = static_cast<float>(c["hc_eps"].asDouble(1e-6));
 
+        /* Qwen4 counts its streams as hc_count, and gates them through a
+           bottleneck hc_lowrank wide */
+        if (c["hc_count"].isNumber()) {
+            hcMult = std::max<size_t>(1, c["hc_count"].asSize(1));
+            hcRank = c["hc_lowrank"].asSize(0);
+        }
+
+        linGateSigmoid = c["output_gate_type"].asString() == "sigmoid";
+
+        /* a layer has a per-layer embedding when its number, counting from
+           one, is in ple_layer_ids - the reference tests layer_idx + 1 */
+        pleIndex.assign(nLayer, -1);
+        const files::json::Value& pleIds = c["ple_layer_ids"];
+        if (pleIds.isArray()) {
+            std::vector<size_t> sorted;
+            for (size_t i = 0; i < pleIds.size(); ++i) sorted.push_back(pleIds[i].asSize(0));
+            std::sort(sorted.begin(), sorted.end());
+            sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+            for (size_t k = 0; k < sorted.size(); ++k)
+                if (sorted[k] >= 1 && sorted[k] <= nLayer) pleIndex[sorted[k] - 1] = static_cast<int>(k);
+        }
+        pleDim         = c["ple_embed_dim"].asSize(0);
+        pleConvKernel  = c["ple_conv_kernel_size"].asSize(0);
+        ngramSize      = c["ngram_size"].asSize(0);
+        headsPerNgram  = c["heads_per_ngram"].asSize(0);
+        ngramVocabBase = c["ngram_vocab_size_base"].asSize(0);
+        ngramDivisor   = std::max<size_t>(1, c["make_ngram_vocab_size_divisible_by"].asSize(1));
+        ngramSeed      = c["seed"].asSize(1234);
+        const files::json::Value& eos = c["eos_token_id"];
+        eosToken = eos.isArray() ? (eos.size() ? eos[0].asSize(0) : 0) : eos.asSize(0);
+
+        qsaHeads    = c["indexer_n_heads"].asSize(0);
+        qsaKVHeads  = c["indexer_kv_heads"].asSize(qsaHeads ? 1 : 0);
+        qsaHeadDim  = c["indexer_head_dim"].asSize(0);
+        qsaBudget   = c["indexer_budget"].asSize(0);
+        qsaCompress = std::max<size_t>(1, c["indexer_compress_ratio"].asSize(1));
+
         /* layer_types names the mixer for each layer; absent means all
            softmax attention, which is every architecture before this one.
            What "linear" and "not linear" mean is the spec's to say */
@@ -843,6 +1012,14 @@ struct LocalConfig {
         }
 
         if (isMoE() && (moeIntermediate == 0 || expertsPerToken > numExperts))
+            return false;
+
+        if (hasPLE() && (ngramSize < 2 || headsPerNgram == 0 || ngramVocabBase < 2
+                         || pleDim == 0 || pleDim % ngramHeads() != 0 || pleConvKernel == 0
+                         || hcMult < 1))
+            return false;
+
+        if (qsaHeads > 0 && (qsaKVHeads != 1 || qsaHeadDim == 0 || qsaBudget < qsaCompress))
             return false;
 
         if (hasLinearLayers()
@@ -1046,6 +1223,43 @@ struct HyperConnection {
     Tensor<float> scale;            // [3]
 };
 
+/*
+    GatedResidual:
+    - Qwen4's hyper-connection. Each stream is RMS-normalised on its own,
+      the normalised streams decide - through a bottleneck rank wide - a
+      sigmoid gate for every one of their values, and the block's input is
+      the mean of the gated streams. inject gives each stream its share of
+      the block's output on the way back; the mixer that ends the stack has
+      none, it only collapses
+*/
+struct GatedResidual {
+    Tensor<float> norm;             // [S * hidden], (1 + w), one hidden-wide group per stream
+    Weight        down;             // [rank, S * hidden]
+    Weight        up;               // [S * hidden, rank]
+    Weight        inject;           // [S, S * hidden]
+};
+
+/*
+    PerLayerEmbedding:
+    - the one layer in Qwen4 that also looks the token ids up again: each
+      position's 2- and 3-gram are hashed into 16 tables, the 16 rows read
+      are concatenated, and that vector is turned into a gated update for
+      every stream. The tables stay in the file (ModelWeights::onDisk)
+*/
+struct PerLayerEmbedding {
+    std::vector<ModelWeights::DiskTensor> tables;   // the shards, in row order
+    size_t rowsPerShard = 0, headDim = 0;
+
+    /* derived from the config exactly as the reference derives them */
+    std::vector<uint64_t> multipliers;              // one per n-gram position
+    std::vector<uint64_t> sizes, offsets;           // per hash head
+
+    Weight        key;              // [S * hidden, pleDim]
+    Weight        value;            // [hidden, pleDim]
+    Tensor<float> normKey, normQuery, normConv;     // [S * hidden], grouped per stream
+    Tensor<float> conv;             // [S * hidden, 1, kernel], depthwise and dilated
+};
+
 
 struct LocalLayer {
     MixerKind     mixer = MixerKind::Attention;
@@ -1092,6 +1306,13 @@ struct LocalLayer {
     Tensor<float> idxKNorm, idxKNormBias, idxApe;
 
     HyperConnection hcAttn, hcFfn;
+
+    /* Qwen4: gated residuals, the per-layer embedding on the layer that has
+       one, and the indexer on the attention layers */
+    GatedResidual grAttn, grFfn;
+    std::shared_ptr<PerLayerEmbedding> ple;
+    Weight        qsaQK;            // [(heads + 1) * dim, hidden]
+    Tensor<float> qsaQNorm, qsaKNorm;
 };
 
 
@@ -1150,6 +1371,16 @@ struct LocalCache {
     */
     std::vector<std::vector<float>> indexKeys, indexGates, poolKeys;
 
+    /*
+        Qwen4's per-layer embedding hashes each position with the two before
+        it, so the token ids are kept; and its dilated convolution needs the
+        last (kernel - 1) * dilation of its inputs, per layer that has one.
+        An attention layer with an indexer keeps each token's index key in
+        indexKeys and one compressed key per complete group in poolKeys.
+    */
+    std::vector<size_t>             tokens;
+    std::vector<std::vector<float>> pleWindow;   // [layer][(kernel-1)*dilation * S*hidden]
+
     size_t length = 0, capacity = 0;
 
     void resize(const LocalConfig& cfg, size_t maxSeq) {
@@ -1163,6 +1394,18 @@ struct LocalCache {
         indexKeys.assign(cfg.nLayer, {});
         indexGates.assign(cfg.nLayer, {});
         poolKeys.assign(cfg.nLayer, {});
+        pleWindow.assign(cfg.nLayer, {});
+        tokens.assign(cfg.hasPLE() ? maxSeq : 0, 0);
+
+        for (size_t l = 0; l < cfg.nLayer; ++l) {
+            if (l < cfg.pleIndex.size() && cfg.pleIndex[l] >= 0)
+                pleWindow[l].assign((cfg.pleConvKernel - 1) * cfg.ngramSize
+                                    * cfg.streams() * cfg.hidden, 0.0f);
+            if (cfg.mixers[l] == MixerKind::Attention && cfg.qsaHeads > 0) {
+                indexKeys[l].assign(maxSeq * cfg.qsaHeadDim, 0.0f);
+                poolKeys[l].assign((maxSeq / cfg.qsaCompress + 1) * cfg.qsaHeadDim, 0.0f);
+            }
+        }
 
         for (size_t l = 0; l < cfg.nLayer; ++l) {
             if (cfg.mixers[l] == MixerKind::GatedDeltaNet || cfg.mixers[l] == MixerKind::KimiDelta) {
@@ -1186,6 +1429,7 @@ struct LocalCache {
         length = 0;
         for (auto& r : recurrent) std::fill(r.begin(), r.end(), 0.0f);
         for (auto& c : convWindow) std::fill(c.begin(), c.end(), 0.0f);
+        for (auto& p : pleWindow) std::fill(p.begin(), p.end(), 0.0f);
     }
 };
 
@@ -1302,6 +1546,7 @@ struct LocalModel {
     Weight                   embed, lmHead;
     Tensor<float>            posEmbed;                 // learned positions only
     Tensor<float>            finalNorm, finalNormBias;
+    GatedResidual            grMixer;                 // Qwen4: collapses the streams at the end
     std::vector<LocalLayer>  layers;
 
     std::string              modelType;
@@ -1487,7 +1732,8 @@ struct LocalModel {
             specFor(root["model_type"].asString(text["model_type"].asString()));
 
         return ModelWeights::plan(directory, quantise,
-                                  spec ? skippedPrefixes(*spec, text) : std::vector<std::string>());
+                                  spec ? skippedPrefixes(*spec, text) : std::vector<std::string>(),
+                                  spec ? spec->diskPatterns : std::vector<std::string>());
     }
 
 
@@ -1542,6 +1788,7 @@ struct LocalModel {
         /* a speculative-decoding head carries a second full bank of experts
            that the ordinary forward pass never reads; do not pay for it */
         weights.skipPrefixes = skippedPrefixes(spec, text);
+        weights.diskPatterns = spec.diskPatterns;
         if (randomSeed && epsilon > 0.0f)
             weights.perturb = perturbInitialiser(*randomSeed, epsilon);
         else if (randomSeed)
@@ -1558,6 +1805,12 @@ struct LocalModel {
         */
         for (const std::string& candidate : spec.prefixCandidates)
             if (weights.contains(candidate + "norm.weight")) { prefix = candidate; break; }
+
+        /* Qwen4 has no final norm to recognise the prefix by; its embedding
+           table is as reliable a landmark */
+        if (spec.names.finalNorm.empty())
+            for (const std::string& candidate : spec.prefixCandidates)
+                if (weights.contains(candidate + "embed_tokens.weight")) { prefix = candidate; break; }
 
         if (!loadTokenizer(directory))       { return false; }
 
@@ -1646,6 +1899,14 @@ struct LocalModel {
         if (fs::exists(directory / "vocab.json") && fs::exists(directory / "merges.txt")) {
             if (tokenizer.load(directory / "vocab.json", directory / "merges.txt")) return true;
             error = "vocab.json/merges.txt: " + tokenizer.error;
+            return false;
+        }
+
+        /* Qwen4 ships tiktoken's file at the top and keeps a tokenizer.json
+           for everything else in a compatibility folder: same vocabulary */
+        if (fs::exists(directory / "tokenizer-compat" / "tokenizer.json")) {
+            if (tokenizer.loadJson(directory / "tokenizer-compat" / "tokenizer.json")) return true;
+            error = "tokenizer-compat/tokenizer.json: " + tokenizer.error;
             return false;
         }
 
@@ -1763,7 +2024,22 @@ struct LocalModel {
 
         finalNorm     = fetchVector(named(spec.names.finalNorm));
         finalNormBias = fetchVector(named(spec.names.finalNormBias));
-        if (!finalNorm.storage) { error = "missing " + named(spec.names.finalNorm); return false; }
+        if (!finalNorm.storage && !spec.names.finalNorm.empty()) {
+            error = "missing " + named(spec.names.finalNorm);
+            return false;
+        }
+
+        /* Qwen4 ends with a gated residual that only collapses, in place of
+           the final norm it does not have */
+        if (cfg.hcRank > 0) {
+            grMixer.norm = fetchVector(named(spec.names.grMixNorm));
+            grMixer.down = fetch(named(spec.names.grMixDown));
+            grMixer.up   = fetch(named(spec.names.grMixUp));
+            if (!gatedResidualOk(grMixer, false)) {
+                error = "missing or misshapen " + named(spec.names.grMixNorm) + " and its projections";
+                return false;
+            }
+        }
 
         if (spec.pos == PosKind::Learned) {
             posEmbed = fetchVector(named(spec.names.posEmbed));
@@ -1822,8 +2098,26 @@ struct LocalModel {
             L.postAttnNorm     = fetchVector(named(spec.names.postAttnNorm, i));
             L.postAttnNormBias = fetchVector(named(spec.names.postAttnNormBias, i));
 
+            /* ---- Qwen4: gated residuals, and the per-layer embedding ------ */
+            if (cfg.hcRank > 0) {
+                L.grAttn.norm   = fetchVector(named(spec.names.grAttnNorm, i));
+                L.grAttn.down   = fetch(named(spec.names.grAttnDown, i));
+                L.grAttn.up     = fetch(named(spec.names.grAttnUp, i));
+                L.grAttn.inject = fetch(named(spec.names.grAttnInject, i));
+                L.grFfn.norm    = fetchVector(named(spec.names.grFfnNorm, i));
+                L.grFfn.down    = fetch(named(spec.names.grFfnDown, i));
+                L.grFfn.up      = fetch(named(spec.names.grFfnUp, i));
+                L.grFfn.inject  = fetch(named(spec.names.grFfnInject, i));
+                if (!gatedResidualOk(L.grAttn, true) || !gatedResidualOk(L.grFfn, true)) {
+                    error = "missing or misshapen gated-residual weights for layer " + std::to_string(i);
+                    return false;
+                }
+            }
+            if (i < cfg.pleIndex.size() && cfg.pleIndex[i] >= 0 && !loadPerLayerEmbedding(L, i))
+                return false;
+
             /* ---- hyper-connections, in front of both halves of the layer -- */
-            if (cfg.streams() > 1) {
+            if (cfg.streams() > 1 && cfg.hcRank == 0) {
                 L.hcAttn.fn    = fetch(named(spec.names.hcAttnFn, i));
                 L.hcAttn.base  = fetchVector(named(spec.names.hcAttnBase, i));
                 L.hcAttn.scale = fetchVector(named(spec.names.hcAttnScale, i));
@@ -1961,6 +2255,21 @@ struct LocalModel {
                 L.kNorm = fetchVector(named(spec.names.kNorm, i));
             }
 
+            /* Qwen4's indexer: one projection giving every index head's query
+               and the single shared index key, and a norm for each */
+            if (cfg.qsaHeads > 0 && L.mixer == MixerKind::Attention) {
+                L.qsaQK    = fetch(named(spec.names.qsaQK, i));
+                L.qsaQNorm = fetchVector(named(spec.names.qsaQNorm, i));
+                L.qsaKNorm = fetchVector(named(spec.names.qsaKNorm, i));
+                if (!L.qsaQK.valid() || L.qsaQK.outDim != (cfg.qsaHeads + 1) * cfg.qsaHeadDim
+                    || L.qsaQK.inDim != cfg.hidden
+                    || !L.qsaQNorm.storage || L.qsaQNorm.numel() != cfg.qsaHeadDim
+                    || !L.qsaKNorm.storage || L.qsaKNorm.numel() != cfg.qsaHeadDim) {
+                    error = "missing or misshapen indexer weights for layer " + std::to_string(i);
+                    return false;
+                }
+            }
+
             /* ---- attention projections --------------------------------- */
             if (!spec.names.qkv.empty()) {
                 // one matrix holding q, k and v stacked in that order
@@ -1998,6 +2307,113 @@ struct LocalModel {
             }
         }
 
+        return true;
+    }
+
+
+    /* a gated residual's four pieces, at the shapes the config implies */
+    bool gatedResidualOk(const GatedResidual& g, bool withInject) const {
+        const size_t S = cfg.streams(), W = S * cfg.hidden;
+        if (!g.norm.storage || g.norm.numel() != W) return false;
+        if (!g.down.valid() || g.down.outDim != cfg.hcRank || g.down.inDim != W) return false;
+        if (!g.up.valid() || g.up.outDim != W || g.up.inDim != cfg.hcRank) return false;
+        if (withInject && (!g.inject.valid() || g.inject.outDim != S || g.inject.inDim != W))
+            return false;
+        return true;
+    }
+
+    /*
+        loadPerLayerEmbedding(L, i):
+        - the table, found shard by shard in row order (or whole), and the
+          hashing constants, derived from the config the way the reference
+          derives them: an odd multiplier per n-gram position from splitmix64,
+          and per hash head a prime table size - the (g+1)th prime from
+          ngram_vocab_size_base, g counting heads across every PLE layer -
+          with each head's rows following the last's
+    */
+    static uint64_t splitmix64(uint64_t v) {
+        v += 0x9E3779B97F4A7C15ull;
+        v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ull;
+        v = (v ^ (v >> 27)) * 0x94D049BB133111EBull;
+        return v ^ (v >> 31);
+    }
+
+    static bool isPrime(uint64_t v) {
+        if (v < 2) return false;
+        if (v % 2 == 0) return v == 2;
+        for (uint64_t d = 3; d * d <= v; d += 2) if (v % d == 0) return false;
+        return true;
+    }
+
+    bool loadPerLayerEmbedding(LocalLayer& L, size_t i) {
+        auto P = std::make_shared<PerLayerEmbedding>();
+        const size_t S = cfg.streams(), W = S * cfg.hidden;
+        const std::string where = " for the per-layer embedding of layer " + std::to_string(i);
+
+        for (size_t k = 0;; ++k) {
+            const ModelWeights::DiskTensor* d = weights.diskTensor(named(spec.names.pleShard, i, k));
+            if (!d) break;
+            P->tables.push_back(*d);
+        }
+        if (P->tables.empty())
+            if (const ModelWeights::DiskTensor* d = weights.diskTensor(named(spec.names.pleTable, i)))
+                P->tables.push_back(*d);
+        if (P->tables.empty()) { error = "missing n-gram table" + where; return false; }
+
+        P->rowsPerShard = P->tables[0].info.shape.size() == 2 ? P->tables[0].info.shape[0] : 0;
+        P->headDim      = P->tables[0].info.shape.size() == 2 ? P->tables[0].info.shape[1] : 0;
+        for (const ModelWeights::DiskTensor& t : P->tables)
+            if (t.info.shape.size() != 2 || t.info.shape[1] != P->headDim
+                || (t.info.dtype != "BF16" && t.info.dtype != "F32")) {
+                error = "n-gram table shards disagree in shape or type" + where;
+                return false;
+            }
+        if (P->headDim * cfg.ngramHeads() != cfg.pleDim) {
+            error = "n-gram rows are " + std::to_string(P->headDim) + " wide, expected "
+                  + std::to_string(cfg.pleDim / cfg.ngramHeads()) + where;
+            return false;
+        }
+
+        P->key       = fetch(named(spec.names.pleKey, i));
+        P->value     = fetch(named(spec.names.pleValue, i));
+        P->normKey   = fetchVector(named(spec.names.pleNormKey, i));
+        P->normQuery = fetchVector(named(spec.names.pleNormQuery, i));
+        P->normConv  = fetchVector(named(spec.names.pleNormConv, i));
+        P->conv      = fetchVector(named(spec.names.pleConv, i));
+        if (!P->key.valid() || P->key.outDim != W || P->key.inDim != cfg.pleDim
+            || !P->value.valid() || P->value.outDim != cfg.hidden || P->value.inDim != cfg.pleDim
+            || !P->normKey.storage || P->normKey.numel() != W
+            || !P->normQuery.storage || P->normQuery.numel() != W
+            || !P->normConv.storage || P->normConv.numel() != W
+            || !P->conv.storage || P->conv.numel() != W * cfg.pleConvKernel) {
+            error = "missing or misshapen projections" + where;
+            return false;
+        }
+
+        const uint64_t index = static_cast<uint64_t>(cfg.pleIndex[i]);
+        const uint64_t maxLong = (uint64_t(1) << 63) - 1;
+        const uint64_t half = std::max<uint64_t>(1, (maxLong / std::max<uint64_t>(cfg.vocab, 1)) / 2);
+        const uint64_t seed = cfg.ngramSeed + 10007ull * index;
+        for (size_t j = 0; j < cfg.ngramSize; ++j)
+            P->multipliers.push_back(2 * (splitmix64(seed + 0x9E3779B97F4A7C15ull * (j + 1)) % half) + 1);
+
+        const size_t heads = cfg.ngramHeads();
+        uint64_t prime = cfg.ngramVocabBase - 1, total = 0;
+        for (size_t g = 0; g < (index + 1) * heads; ++g) {
+            do { ++prime; } while (!isPrime(prime));
+            if (g >= index * heads) {
+                P->sizes.push_back(prime);
+                P->offsets.push_back(total);
+                total += prime;
+            }
+        }
+        if (total > P->rowsPerShard * P->tables.size()) {
+            error = "n-gram table has " + std::to_string(P->rowsPerShard * P->tables.size())
+                  + " rows but the hashes reach " + std::to_string(total) + where;
+            return false;
+        }
+
+        L.ple = P;
         return true;
     }
 
@@ -2121,6 +2537,11 @@ struct LocalModel {
         visit(L.mlaQA); visit(L.mlaQB); visit(L.mlaKVA);
         visit(L.idxQB); visit(L.idxK);  visit(L.idxWeights); visit(L.idxGate);
         visit(L.hcAttn.fn); visit(L.hcFfn.fn);
+
+        visit(L.grAttn.down); visit(L.grAttn.up); visit(L.grAttn.inject);
+        visit(L.grFfn.down);  visit(L.grFfn.up);  visit(L.grFfn.inject);
+        if (L.ple) { visit(L.ple->key); visit(L.ple->value); }
+        visit(L.qsaQK);
     }
 
     template <typename Visit>
@@ -2398,6 +2819,89 @@ struct LocalModel {
 
 
     /*
+        indexKeysFor(h, L, layer, count, startPos, cache, queries):
+        - Qwen4's indexer, the part that runs once per token. One projection
+          gives every index head's query and one shared index key. The
+          queries are normalised and rotated and handed back for scoring;
+          the key is kept as it comes, and each time a group of qsaCompress
+          keys completes, their mean - normalised, then rotated to the
+          group's FIRST position - becomes that group's compressed key
+    */
+    void indexKeysFor(const float* h, const LocalLayer& L, size_t layer, size_t count,
+                      size_t startPos, LocalCache& cache, std::vector<float>& queries) const {
+        const size_t IH = cfg.qsaHeads, ID = cfg.qsaHeadDim, C = cfg.qsaCompress;
+        const size_t rot = std::min(cfg.rotaryDims(), ID);
+        std::vector<float> qk(count * (IH + 1) * ID);
+        apply(h, L.qsaQK, qk.data(), count);
+
+        queries.assign(count * IH * ID, 0.0f);
+        float* raw  = cache.indexKeys[layer].data();
+        float* pool = cache.poolKeys[layer].data();
+
+        for (size_t t = 0; t < count; ++t) {
+            const size_t pos = startPos + t;
+            const float* row = &qk[t * (IH + 1) * ID];
+
+            for (size_t head = 0; head < IH; ++head) {
+                float* qh = &queries[(t * IH + head) * ID];
+                rmsNormRow(row + head * ID, L.qsaQNorm.ptr, qh, ID, cfg.normEps, 1.0f);
+                ropeRow(qh, 1, ID, pos, cfg.ropeTheta, rot);
+            }
+            std::copy(row + IH * ID, row + (IH + 1) * ID, raw + pos * ID);
+
+            if ((pos + 1) % C == 0) {
+                const size_t group = pos / C;
+                float* into = pool + group * ID;
+                std::fill(into, into + ID, 0.0f);
+                for (size_t j = group * C; j <= pos; ++j)
+                    for (size_t d = 0; d < ID; ++d) into[d] += raw[j * ID + d];
+                for (size_t d = 0; d < ID; ++d) into[d] /= static_cast<float>(C);
+                rmsNormRow(into, L.qsaKNorm.ptr, into, ID, cfg.normEps, 1.0f);
+                ropeRow(into, 1, ID, group * C, cfg.ropeTheta, rot);
+            }
+        }
+    }
+
+    /*
+        selectIndexedKeys(query, layer, position, cache, keys):
+        - which keys the query at `position` may see. While no more than
+          qsaBudget / qsaCompress groups are complete that is all of them, and
+          true says so. Past that, each complete group is scored by summing,
+          over the index heads, the ReLU of the head's query against the
+          group's compressed key; the best qsaBudget / qsaCompress groups
+          give their keys, the group still filling gives its own whatever it
+          scores, and false hands back that sorted list
+    */
+    bool selectIndexedKeys(const float* query, size_t layer, size_t position,
+                           const LocalCache& cache, std::vector<uint32_t>& keys) const {
+        const size_t IH = cfg.qsaHeads, ID = cfg.qsaHeadDim, C = cfg.qsaCompress;
+        const size_t complete = (position + 1) / C, budget = cfg.qsaBudget / C;
+        if (complete <= budget) return true;
+
+        const float* pool = cache.poolKeys[layer].data();
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ID));
+        std::vector<std::pair<float, uint32_t>> scored(complete);
+        for (size_t g = 0; g < complete; ++g) {
+            float s = 0.0f;
+            for (size_t head = 0; head < IH; ++head)
+                s += std::max(0.0f, kernels::dot(query + head * ID, pool + g * ID, ID));
+            scored[g] = {s * inv, static_cast<uint32_t>(g)};
+        }
+        std::partial_sort(scored.begin(), scored.begin() + static_cast<long>(budget), scored.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first > b.first || (a.first == b.first && a.second < b.second);
+                          });
+
+        keys.clear();
+        for (size_t n = 0; n < budget; ++n)
+            for (size_t j = 0; j < C; ++j)
+                keys.push_back(static_cast<uint32_t>(scored[n].second * C + j));
+        for (size_t j = complete * C; j <= position; ++j) keys.push_back(static_cast<uint32_t>(j));
+        std::sort(keys.begin(), keys.end());
+        return false;
+    }
+
+    /*
         attentionMixer(h, L, layer, count, startPos, cache, out):
         - ordinary softmax attention, with two options the newer models add.
           attnOutputGate makes q_proj emit twice the query width, the second
@@ -2478,35 +2982,48 @@ struct LocalModel {
                       cache.values[layer].begin() + static_cast<long>((startPos + t) * KW));
         }
 
+        /* Qwen4's indexer: its keys go into the cache now, so that every
+           query below can be scored against all the groups complete by then */
+        std::vector<float> indexQueries;
+        if (L.qsaQK.valid()) indexKeysFor(h, L, layer, count, startPos, cache, indexQueries);
+        std::vector<uint32_t> chosen;
+
         const float invSqrtD = 1.0f / std::sqrt(static_cast<float>(D));
 
         for (size_t t = 0; t < count; ++t) {
             const size_t position = startPos + t;
+
+            /* every key up to here, unless the indexer has narrowed them */
+            const bool dense = !L.qsaQK.valid()
+                || selectIndexedKeys(&indexQueries[t * cfg.qsaHeads * cfg.qsaHeadDim],
+                                     layer, position, cache, chosen);
+            const size_t seen = dense ? position + 1 : chosen.size();
+            const auto keyAt = [&](size_t n) -> size_t { return dense ? n : chosen[n]; };
 
             for (size_t head = 0; head < cfg.nHead; ++head) {
                 const size_t kvHead = head / cfg.group();
                 const float* qh = &q[t * cfg.nHead * qStride + head * qStride];
 
                 float best = -1e30f;
-                for (size_t j = 0; j <= position; ++j) {
+                for (size_t n = 0; n < seen; ++n) {
                     const float sc =
-                        kernels::dot(qh, &cache.keys[layer][j * KW + kvHead * D], D) * invSqrtD;
-                    scores[j] = sc;
+                        kernels::dot(qh, &cache.keys[layer][keyAt(n) * KW + kvHead * D], D) * invSqrtD;
+                    scores[n] = sc;
                     best = std::max(best, sc);
                 }
 
                 float sum = 0.0f;
-                for (size_t j = 0; j <= position; ++j) {
-                    scores[j] = std::exp(scores[j] - best);
-                    sum += scores[j];
+                for (size_t n = 0; n < seen; ++n) {
+                    scores[n] = std::exp(scores[n] - best);
+                    sum += scores[n];
                 }
                 const float invSum = 1.0f / sum;
 
                 float* o = &attn[t * QW + head * D];
                 for (size_t d = 0; d < D; ++d) o[d] = 0.0f;
-                for (size_t j = 0; j <= position; ++j) {
-                    const float w = scores[j] * invSum;
-                    const float* vh = &cache.values[layer][j * KW + kvHead * D];
+                for (size_t n = 0; n < seen; ++n) {
+                    const float w = scores[n] * invSum;
+                    const float* vh = &cache.values[layer][keyAt(n) * KW + kvHead * D];
                     for (size_t d = 0; d < D; ++d) o[d] += w * vh[d];
                 }
 
@@ -2714,7 +3231,8 @@ struct LocalModel {
                    ordinary norms in this same architecture */
                 rmsNormRow(o, L.linNorm.ptr, o, VD, cfg.normEps);
                 const float* gate = &z[t * VW + vHead * VD];
-                for (size_t d = 0; d < VD; ++d) o[d] *= siluOf(gate[d]);
+                if (cfg.linGateSigmoid) for (size_t d = 0; d < VD; ++d) o[d] *= sigmoidOf(gate[d]);
+                else                    for (size_t d = 0; d < VD; ++d) o[d] *= siluOf(gate[d]);
             }
         if (trace) trace->add(tag + "gatednorm", core.data(), count * VW);
 
@@ -3179,6 +3697,156 @@ struct LocalModel {
     }
 
 
+    /* each hidden-wide group of a stream-wide row normalised on its own,
+       with Qwen's (1 + w) */
+    void groupNorm(const float* x, const Tensor<float>& w, float* out) const {
+        const size_t H = cfg.hidden;
+        for (size_t n = 0; n < cfg.streams(); ++n)
+            rmsNormRow(x + n * H, w.ptr + n * H, out + n * H, H, cfg.normEps, 1.0f);
+    }
+
+    /*
+        gatedCollapse(x, g, count, out, inject):
+        - Qwen4's way into a block. The streams are normalised one by one;
+          a bottleneck turns them into a sigmoid gate for every value
+              gate = sigmoid(up(silu(down(normed) / S)))
+          and the block's input is the mean over streams of gate * normed.
+          With inject given, it also receives each stream's share of the
+          block's output, 2 * sigmoid(inject(normed) / S), for gatedExpand
+    */
+    void gatedCollapse(const float* x, const GatedResidual& g, size_t count,
+                       float* out, float* inject) const {
+        const size_t H = cfg.hidden, S = cfg.streams(), W = S * H, R = cfg.hcRank;
+        const float invS = 1.0f / static_cast<float>(S);
+        std::vector<float> normed(count * W), low(count * R), gate(count * W);
+
+        for (size_t t = 0; t < count; ++t) groupNorm(x + t * W, g.norm, &normed[t * W]);
+        apply(normed.data(), g.down, low.data(), count);
+        for (float& v : low) v = siluOf(v * invS);
+        apply(low.data(), g.up, gate.data(), count);
+
+        for (size_t t = 0; t < count; ++t) {
+            float* into = out + t * H;
+            std::fill(into, into + H, 0.0f);
+            for (size_t n = 0; n < S; ++n)
+                for (size_t i = 0; i < H; ++i) {
+                    const size_t at = t * W + n * H + i;
+                    into[i] += sigmoidOf(gate[at]) * normed[at];
+                }
+            for (size_t i = 0; i < H; ++i) into[i] *= invS;
+        }
+
+        if (inject) {
+            apply(normed.data(), g.inject, inject, count);
+            for (size_t i = 0; i < count * S; ++i) inject[i] = 2.0f * sigmoidOf(inject[i] * invS);
+        }
+    }
+
+    /* and back out: every stream keeps what it had, plus its share of out */
+    void gatedExpand(float* x, const float* out, const float* inject, size_t count) const {
+        const size_t H = cfg.hidden, S = cfg.streams();
+        for (size_t t = 0; t < count; ++t)
+            for (size_t n = 0; n < S; ++n) {
+                const float w = inject[t * S + n];
+                float* stream = x + (t * S + n) * H;
+                for (size_t i = 0; i < H; ++i) stream[i] += w * out[t * H + i];
+            }
+    }
+
+    /*
+        perLayerEmbedding(x, L, layer, count, startPos, cache):
+        - Qwen4's per-layer embedding, added into every stream before the
+          layer runs.
+        - each position's n-grams: the token, and the ones before it back to
+          the last end-of-sequence (positions before that, or before the
+          start, read as eos). A 2-gram hashes as t0*m0 ^ t1*m1 and a 3-gram
+          adds ^ t2*m2; each hash, mod a head's prime size plus its offset,
+          is a row of the table, and the 16 rows read make one vector
+        - that vector gives a value shared by all streams and a key per
+          stream. A stream's gate is its normalised self dotted with its key,
+          over sqrt(hidden), square-rooted keeping the sign, then sigmoid;
+          the gated values are normalised and run through a depthwise causal
+          convolution dilated by the n-gram size, and the update is the gated
+          values plus that convolution
+    */
+    void perLayerEmbedding(float* x, const LocalLayer& L, size_t layer, size_t count,
+                           size_t startPos, LocalCache& cache,
+                           const std::string& tag, LocalTrace* trace) const {
+        const PerLayerEmbedding& P = *L.ple;
+        const size_t H = cfg.hidden, S = cfg.streams(), W = S * H, E = cfg.pleDim;
+        const size_t N = cfg.ngramSize, per = cfg.headsPerNgram;
+        const size_t K = cfg.pleConvKernel, dil = cfg.ngramSize, D = (K - 1) * dil;
+        const uint64_t eos = cfg.eosToken;
+
+        std::vector<float> emb(count * E, 0.0f);
+        std::vector<uint64_t> shifted(N);
+        for (size_t t = 0; t < count; ++t) {
+            const size_t pos = startPos + t;
+            shifted[0] = cache.tokens[pos];
+            bool open = true;               // no eos met yet, going back
+            for (size_t back = 1; back < N; ++back) {
+                if (back > 1 && pos + 1 >= back && cache.tokens[pos - back + 1] == eos) open = false;
+                shifted[back] = (open && pos >= back) ? cache.tokens[pos - back] : eos;
+            }
+
+            for (size_t n = 2; n <= N; ++n) {
+                uint64_t mixed = shifted[0] * P.multipliers[0];
+                for (size_t j = 1; j < n; ++j) mixed ^= shifted[j] * P.multipliers[j];
+                for (size_t k = 0; k < per; ++k) {
+                    const size_t head = (n - 2) * per + k;
+                    const uint64_t row = mixed % P.sizes[head] + P.offsets[head];
+                    float* into = &emb[t * E + head * P.headDim];
+                    const size_t shard = static_cast<size_t>(row / P.rowsPerShard);
+                    if (!weights.readRow(P.tables[shard], static_cast<size_t>(row % P.rowsPerShard), into))
+                        std::fill(into, into + P.headDim, 0.0f);
+                }
+            }
+        }
+
+        std::vector<float> key(count * W), value(count * H), query(W);
+        std::vector<float> gated(count * W), normed(count * W);
+        apply(emb.data(), P.key, key.data(), count);
+        apply(emb.data(), P.value, value.data(), count);
+
+        const float invSqrtH = 1.0f / std::sqrt(static_cast<float>(H));
+        for (size_t t = 0; t < count; ++t) {
+            float* kt = &key[t * W];
+            groupNorm(kt, P.normKey, kt);
+            groupNorm(x + t * W, P.normQuery, query.data());
+            for (size_t n = 0; n < S; ++n) {
+                float g = kernels::dot(kt + n * H, &query[n * H], H) * invSqrtH;
+                const float sign = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+                g = sigmoidOf(std::sqrt(std::max(std::fabs(g), 1e-6f)) * sign);
+                for (size_t i = 0; i < H; ++i) gated[t * W + n * H + i] = g * value[t * H + i];
+            }
+            groupNorm(&gated[t * W], P.normConv, &normed[t * W]);
+        }
+
+        /* the convolution reads the last D normalised inputs before this
+           call (the window) followed by this call's own */
+        std::vector<float>& window = cache.pleWindow[layer];
+        const auto input = [&](size_t index, size_t c) -> float {
+            return index < D ? window[index * W + c] : normed[(index - D) * W + c];
+        };
+        std::vector<float> update(count * W);
+        for (size_t t = 0; t < count; ++t)
+            for (size_t c = 0; c < W; ++c) {
+                float sum = 0.0f;
+                for (size_t k = 0; k < K; ++k)
+                    sum += P.conv.ptr[c * K + k] * input(t + D - (K - 1 - k) * dil, c);
+                update[t * W + c] = gated[t * W + c] + siluOf(sum);
+            }
+
+        std::vector<float> next(D * W);
+        for (size_t r = 0; r < D; ++r)
+            for (size_t c = 0; c < W; ++c) next[r * W + c] = input(count + r, c);
+        window.swap(next);
+
+        for (size_t i = 0; i < count * W; ++i) x[i] += update[i];
+        if (trace) trace->add(tag + "ple", update.data(), count * W);
+    }
+
+
     /* SwiGLU's product, with the clamp some models put on both inputs */
     float swiglu(float gate, float up) const {
         if (cfg.swigluLimit > 0.0f) {
@@ -3508,9 +4176,14 @@ struct LocalModel {
             With S of one, x is the ordinary residual and both are skipped.
         */
         const size_t S = cfg.streams();
+        const bool gatedStreams = S > 1 && cfg.hcRank > 0;     // Qwen4's kind, not GLM's
         std::vector<float> x(count * S * H), h(count * H), proj(count * H);
         std::vector<float> collapsed(S > 1 ? count * H : 0);
-        std::vector<float> post(S > 1 ? count * S : 0), comb(S > 1 ? count * S * S : 0);
+        std::vector<float> post(S > 1 ? count * S : 0), comb(S > 1 && !gatedStreams ? count * S * S : 0);
+
+        /* the per-layer embedding hashes each position with those before it */
+        if (cfg.hasPLE())
+            for (size_t t = 0; t < count; ++t) cache.tokens[startPos + t] = ids[t];
 
         /* a mixture-of-experts layer sizes its own scratch per expert, so
            the dense feed-forward buffers are only wanted when some layer is
@@ -3544,14 +4217,23 @@ struct LocalModel {
             const LocalLayer& L = layers[l];
             const std::string tag = expandName(spec.tracePrefix, l);
 
+            if (L.ple) perLayerEmbedding(x.data(), L, l, count, startPos, cache, tag, trace);
+
             const float* in = x.data();
-            if (S > 1) {
+            if (gatedStreams) {
+                gatedCollapse(x.data(), L.grAttn, count, collapsed.data(), post.data());
+                in = collapsed.data();
+            } else if (S > 1) {
                 hcCollapse(x.data(), L.hcAttn, count, collapsed.data(), post.data(), comb.data());
                 in = collapsed.data();
             }
 
-            for (size_t t = 0; t < count; ++t)
-                normRow(&in[t * H], L.inputNorm, L.inputNormBias, &h[t * H], H);
+            /* Qwen4 has no input norm: the gated residual normalised already */
+            if (L.inputNorm.storage)
+                for (size_t t = 0; t < count; ++t)
+                    normRow(&in[t * H], L.inputNorm, L.inputNormBias, &h[t * H], H);
+            else
+                std::copy(in, in + count * H, h.begin());
             if (trace) trace->add(tag + "ln1", h.data(), count * H);
 
             /* the only place the layer kinds differ: everything either side
@@ -3574,18 +4256,25 @@ struct LocalModel {
                     break;
             }
 
-            if (S > 1) hcExpand(x.data(), proj.data(), post.data(), comb.data(), count);
-            else       for (size_t i = 0; i < count * H; ++i) x[i] += proj[i];
+            if (gatedStreams)  gatedExpand(x.data(), proj.data(), post.data(), count);
+            else if (S > 1)    hcExpand(x.data(), proj.data(), post.data(), comb.data(), count);
+            else               for (size_t i = 0; i < count * H; ++i) x[i] += proj[i];
             if (trace) trace->add(tag + "res1", x.data(), count * S * H);
 
             in = x.data();
-            if (S > 1) {
+            if (gatedStreams) {
+                gatedCollapse(x.data(), L.grFfn, count, collapsed.data(), post.data());
+                in = collapsed.data();
+            } else if (S > 1) {
                 hcCollapse(x.data(), L.hcFfn, count, collapsed.data(), post.data(), comb.data());
                 in = collapsed.data();
             }
 
-            for (size_t t = 0; t < count; ++t)
-                normRow(&in[t * H], L.postAttnNorm, L.postAttnNormBias, &h[t * H], H);
+            if (L.postAttnNorm.storage)
+                for (size_t t = 0; t < count; ++t)
+                    normRow(&in[t * H], L.postAttnNorm, L.postAttnNormBias, &h[t * H], H);
+            else
+                std::copy(in, in + count * H, h.begin());
             if (trace) trace->add(tag + "ln2", h.data(), count * H);
 
             if (L.moe) {
@@ -3608,20 +4297,26 @@ struct LocalModel {
                 if (trace) trace->add(tag + "mlpout", proj.data(), count * H);
             }
 
-            if (S > 1) hcExpand(x.data(), proj.data(), post.data(), comb.data(), count);
-            else       for (size_t i = 0; i < count * H; ++i) x[i] += proj[i];
+            if (gatedStreams)  gatedExpand(x.data(), proj.data(), post.data(), count);
+            else if (S > 1)    hcExpand(x.data(), proj.data(), post.data(), comb.data(), count);
+            else               for (size_t i = 0; i < count * H; ++i) x[i] += proj[i];
             if (trace) trace->add(tag + "res2", x.data(), count * S * H);
         }
 
         cache.length = startPos + count;
 
-        /* the streams end as their plain mean, then the usual final norm */
+        /* the streams end as their plain mean, then the usual final norm -
+           or, in Qwen4, collapsed by a last gated residual with no norm after */
         std::vector<float> lastIn(H, 0.0f), last(H);
         const float* lastRow = &x[(count - 1) * S * H];
-        for (size_t n = 0; n < S; ++n)
-            for (size_t i = 0; i < H; ++i) lastIn[i] += lastRow[n * H + i] / static_cast<float>(S);
+        if (gatedStreams)
+            gatedCollapse(lastRow, grMixer, 1, lastIn.data(), nullptr);
+        else
+            for (size_t n = 0; n < S; ++n)
+                for (size_t i = 0; i < H; ++i) lastIn[i] += lastRow[n * H + i] / static_cast<float>(S);
 
-        normRow(lastIn.data(), finalNorm, finalNormBias, last.data(), H);
+        if (finalNorm.storage) normRow(lastIn.data(), finalNorm, finalNormBias, last.data(), H);
+        else                   last = lastIn;
         if (trace) trace->add(spec.traceFinalNorm, last.data(), H);
 
         Weight head = lmHead;

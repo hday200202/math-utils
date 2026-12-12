@@ -887,6 +887,77 @@ static void testQwen3Next(const std::string& dir, const std::string& oracleDir) 
 }
 
 
+/*
+    testQwen4(dir, oracleDir):
+    - Qwen4's three new pieces against transformers' own module: four
+      residual streams joined by gated residuals, the per-layer embedding's
+      hashed n-gram table read row by row from disk, and the attention
+      indexer, whose budget the 20-token sequence outgrows so that the
+      selection actually runs. The tiny checkpoint is in the real one's
+      layout - stacked experts, a sharded table, model.language_model. and a
+      nested text_config - so the loader is tested as it will be used.
+*/
+static void testQwen4(const std::string& dir, const std::string& oracleDir) {
+    section("qwen4_moe through LocalModel");
+
+    if (!fs::exists(dir + "/config.json")) {
+        std::cout << "    skipped: no model at " << dir
+                  << " (py tools/qwen4_oracle.py)" << std::endl;
+        return;
+    }
+
+    ai::LocalModel model;
+    if (!model.load(dir)) {
+        check("qwen4_moe loads (" + model.error + ")", false);
+        return;
+    }
+    check("qwen4_moe loads", true);
+    check("detected as qwen4_moe", model.modelType == "qwen4_moe");
+    check("the text tower is under model.language_model.",
+          model.prefix == "model.language_model.");
+
+    check("linear, linear, attention, attention",
+          model.cfg.mixers.size() == 4
+       && model.cfg.mixers[0] == ai::MixerKind::GatedDeltaNet
+       && model.cfg.mixers[1] == ai::MixerKind::GatedDeltaNet
+       && model.cfg.mixers[2] == ai::MixerKind::Attention
+       && model.cfg.mixers[3] == ai::MixerKind::Attention);
+
+    check("four streams, gated through a rank-16 bottleneck",
+          model.cfg.streams() == 4 && model.cfg.hcRank == 16
+       && model.layers[0].grAttn.down.outDim == 16 && model.layers[3].grFfn.inject.outDim == 4
+       && model.grMixer.up.outDim == 4 * model.cfg.hidden);
+    check("no input, post-attention or final norm",
+          !model.layers[0].inputNorm.storage && !model.finalNorm.storage);
+
+    check("the stacked experts were entered one by one",
+          model.layers[0].experts.size() == 8
+       && model.layers[0].experts[7].gate.outDim == 32 && model.layers[0].experts[7].gate.inDim == 64
+       && model.layers[0].experts[7].down.outDim == 64 && model.layers[0].experts[7].down.inDim == 32);
+
+    check("the Gated DeltaNet output gate is a sigmoid", model.cfg.linGateSigmoid);
+
+    check("the per-layer embedding is on layer 1 only",
+          !model.layers[0].ple && model.layers[1].ple && !model.layers[2].ple);
+    const std::string shard0 = model.prefix + "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    check("its table is left on disk, in four shards",
+          model.layers[1].ple && model.layers[1].ple->tables.size() == 4
+       && model.layers[1].ple->headDim == 8
+       && model.weights.diskTensor(shard0) != nullptr
+       && !model.weights.rawBF16(shard0).storage
+       && !model.weights.tensor(shard0).storage);
+
+    check("the attention layers carry the indexer",
+          model.layers[2].qsaQK.valid() && model.layers[3].qsaQK.valid()
+       && !model.layers[1].qsaQK.valid());
+
+    const std::vector<size_t> ids = {5, 17, 42, 7, 300, 12, 99, 250, 2, 61,
+                                     8, 77, 123, 400, 33, 5, 17, 42, 90, 11};
+    diffAgainstOracle(model, ids, oracleDir, 5e-3, 371);
+    testCache(model, ids);
+}
+
+
 /* ========================================================================= //
     Synthetic weights
 
@@ -1172,6 +1243,8 @@ int main(int argc, char** argv) {
     testQwen3(qwenDir, qwenOracle);
     testQwen3Next(argc > 5 ? argv[5] : "models/tiny-qwen3next",
                   argc > 6 ? argv[6] : "out/qwen3next-oracle");
+    testQwen4(argc > 7 ? argv[7] : "models/tiny-qwen4",
+              argc > 8 ? argv[8] : "out/qwen4-oracle");
     /* both norm conventions: qwen3 stores a scale that must start at one,
        qwen3_next a deviation from one that must start at zero. A single
        model cannot tell the two apart, so both are exercised */
