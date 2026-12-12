@@ -97,10 +97,22 @@ Downloads only what is needed: `config.json`, a tokenizer, `tokenizer_config.jso
 for its chat template, and the shards named by the index. `--check` prints the
 size and the estimated speed before committing to the download.
 
-Supported architectures: `gpt2`, `llama`, `mistral`, `qwen2`, `qwen3`,
-`qwen3_5`, `qwen3_next`, `qwen3_moe`, `qwen4_moe`, `glm5_next`, `phi3`.
-Anything else is refused at load with the reason, rather than running and
-producing nonsense.
+Supported architecture registrations: `gpt2`, `llama`, `mistral`, `qwen2`,
+`qwen3`, `phi3`, `qwen3_5`, `qwen3_5_text`, `qwen3_next`, `qwen3_moe`,
+`qwen4_moe`, `qwen4_moe_text`, `mixtral`, `qwen2_moe`, `glm5_next` and
+`glm5_next_text`. The download helper uses the same list.
+
+Mixtral maps its `block_sparse_moe` expert matrices and `num_local_experts`;
+Qwen2 MoE supports its gated shared expert, unnormalized routing default,
+`decoder_sparse_step` and `mlp_only_layers`. Both have independent synthetic
+NumPy checks for CPU and GPU; full trained checkpoints have not been tested.
+
+Default, linear and Llama 3.1/3.2 RoPE scaling and per-layer sliding windows
+are implemented. Other scaling modes (including YaRN, dynamic NTK and
+LongRoPE) are explicitly rejected rather than silently using incorrect
+positions. A registered architecture does not imply every checkpoint variant
+or tokenizer is supported. The existing latent-attention RoPE limitation also
+remains; multimodal registrations run their text tower only.
 
 ### Qwen4 (`qwen4_moe`)
 

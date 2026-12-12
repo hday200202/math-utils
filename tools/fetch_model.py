@@ -34,6 +34,7 @@ BASE = "https://huggingface.co"
 # engine could have run - which is exactly what happened with qwen3_moe.
 SUPPORTED = {"gpt2", "llama", "mistral", "qwen2", "qwen3", "phi3",
              "qwen3_5", "qwen3_5_text", "qwen3_next", "qwen3_moe",
+             "qwen4_moe", "qwen4_moe_text",
              "mixtral", "qwen2_moe", "glm5_next", "glm5_next_text"}
 
 # these carry a bank of experts. The loader routes them, so the presence of

@@ -812,7 +812,7 @@ static void testFastQuantization() {
 
 static void testDeltaStep() {
     section("fused recurrent state update");
-    for (const auto dimensions : {std::pair<size_t,size_t>{3,7}, {32,64}, {128,128}}) {
+    for (const auto& dimensions : {std::pair<size_t,size_t>{3,7}, {32,64}, {128,128}}) {
         const auto [K,V] = dimensions;
         for (bool channelDecay : {false,true}) {
             std::vector<float> actual(K * V), expected(K * V), key(K), query(K), decay(K), value(V);
@@ -1590,21 +1590,31 @@ int main(int argc, char** argv) {
     testCores();
     testFp8();
     testPoolAndRows();
-    testGPT2(gpt2Dir, gpt2Oracle);
-    testQwen3(qwenDir, qwenOracle);
-    testQwen3Next(argc > 5 ? argv[5] : "models/tiny-qwen3next",
-                  argc > 6 ? argv[6] : "out/qwen3next-oracle");
-    testQwen4(argc > 7 ? argv[7] : "models/tiny-qwen4",
-              argc > 8 ? argv[8] : "out/qwen4-oracle");
-    /* both norm conventions: qwen3 stores a scale that must start at one,
-       qwen3_next a deviation from one that must start at zero. A single
-       model cannot tell the two apart, so both are exercised */
-    testSynthetic(argc > 5 ? argv[5] : "models/tiny-qwen3next");
-    testSynthetic(qwenDir);
-    testPerturbed(argc > 5 ? argv[5] : "models/tiny-qwen3next");
-    testPerturbed(qwenDir);
+    testQuantDotProducts();
+    testFastQuantization();
+    testStreamedReader();
+    testDeltaStep();
+    testRecurrentMixerChunks();
+    testFp8Streaming();
     testQuantRoundTrip();
-    testQuantModel(qwenDir);
+    if (!unitOnly) {
+        testGPT2(gpt2Dir, gpt2Oracle);
+        testQwen3(qwenDir, qwenOracle);
+        testQwen3Next(argc > 5 ? argv[5] : "models/tiny-qwen3next",
+                      argc > 6 ? argv[6] : "out/qwen3next-oracle");
+        testQwen4(argc > 7 ? argv[7] : "models/tiny-qwen4",
+                  argc > 8 ? argv[8] : "out/qwen4-oracle");
+        /* both norm conventions: qwen3 stores a scale that must start at one,
+           qwen3_next a deviation from one that must start at zero. A single
+           model cannot tell the two apart, so both are exercised */
+        testSynthetic(argc > 5 ? argv[5] : "models/tiny-qwen3next");
+        testSynthetic(qwenDir);
+        testPerturbed(argc > 5 ? argv[5] : "models/tiny-qwen3next");
+        testPerturbed(qwenDir);
+        testQuantModel(qwenDir);
+    } else {
+        std::cout << "\nUnit mode: checkpoint/oracle integration tests were not run.\n";
+    }
 
     std::cout << "\n"
               << (failures ? COLOR_RED : COLOR_GREEN)

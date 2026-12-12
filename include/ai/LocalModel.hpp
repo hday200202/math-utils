@@ -683,6 +683,8 @@ inline const std::vector<ArchSpec>& specRegistry() {
         qwen3MoeSpec(),
         qwen4MoeSpec("qwen4_moe"),
         qwen4MoeSpec("qwen4_moe_text"),
+        mixtralSpec(),
+        qwen2MoeSpec(),
         glm5NextSpec("glm5_next"),
         glm5NextSpec("glm5_next_text"),
     };
@@ -3160,54 +3162,66 @@ struct LocalModel {
            query below can be scored against all the groups complete by then */
         std::vector<float> indexQueries;
         if (L.qsaQK.valid()) indexKeysFor(h, L, layer, count, startPos, cache, indexQueries);
-        std::vector<uint32_t> chosen;
 
-        const float invSqrtD = 1.0f / std::sqrt(static_cast<float>(D));
+        if (!L.qsaQK.valid()) {
+            kernels::attention(q.data(), cache.keys[layer].data(), cache.values[layer].data(),
+                attn.data(), count, startPos, cfg.nHead, cfg.nKVHead, D, qStride,
+                cfg.attentionWindow(layer));
+        } else {
+            /*
+                The indexer narrows a query's keys only once the context is
+                past its budget. A query it leaves alone attends exactly as
+                any other layer's does; one it narrows attends over the keys
+                it chose and no others
+            */
+            std::vector<uint32_t> chosen;
+            std::vector<float> scores;
+            const float invSqrtD = 1.0f / std::sqrt(static_cast<float>(D));
 
-        for (size_t t = 0; t < count; ++t) {
-            const size_t position = startPos + t;
+            for (size_t t = 0; t < count; ++t) {
+                const size_t position = startPos + t;
+                float* qt = &q[t * cfg.nHead * qStride];
 
-            /* every key up to here, unless the indexer has narrowed them */
-            const bool dense = !L.qsaQK.valid()
-                || selectIndexedKeys(&indexQueries[t * cfg.qsaHeads * cfg.qsaHeadDim],
-                                     layer, position, cache, chosen);
-            const size_t seen = dense ? position + 1 : chosen.size();
-            const auto keyAt = [&](size_t n) -> size_t { return dense ? n : chosen[n]; };
-
-            for (size_t head = 0; head < cfg.nHead; ++head) {
-                const size_t kvHead = head / cfg.group();
-                const float* qh = &q[t * cfg.nHead * qStride + head * qStride];
-
-                float best = -1e30f;
-                for (size_t n = 0; n < seen; ++n) {
-                    const float sc =
-                        kernels::dot(qh, &cache.keys[layer][keyAt(n) * KW + kvHead * D], D) * invSqrtD;
-                    scores[n] = sc;
-                    best = std::max(best, sc);
+                if (selectIndexedKeys(&indexQueries[t * cfg.qsaHeads * cfg.qsaHeadDim],
+                                      layer, position, cache, chosen)) {
+                    kernels::attention(qt, cache.keys[layer].data(), cache.values[layer].data(),
+                        &attn[t * QW], 1, position, cfg.nHead, cfg.nKVHead, D, qStride,
+                        cfg.attentionWindow(layer), false);
+                    continue;
                 }
 
-                float sum = 0.0f;
-                for (size_t n = 0; n < seen; ++n) {
-                    scores[n] = std::exp(scores[n] - best);
-                    sum += scores[n];
-                }
-                const float invSum = 1.0f / sum;
+                scores.resize(chosen.size());
+                for (size_t head = 0; head < cfg.nHead; ++head) {
+                    const size_t kvHead = head / cfg.group();
+                    const float* qh = qt + head * qStride;
 
-                float* o = &attn[t * QW + head * D];
-                for (size_t d = 0; d < D; ++d) o[d] = 0.0f;
-                for (size_t n = 0; n < seen; ++n) {
-                    const float w = scores[n] * invSum;
-                    const float* vh = &cache.values[layer][keyAt(n) * KW + kvHead * D];
-                    for (size_t d = 0; d < D; ++d) o[d] += w * vh[d];
-                }
+                    float best = -1e30f;
+                    for (size_t n = 0; n < chosen.size(); ++n) {
+                        scores[n] = kernels::dot(qh, &cache.keys[layer][chosen[n] * KW + kvHead * D], D)
+                                  * invSqrtD;
+                        best = std::max(best, scores[n]);
+                    }
+                    float sum = 0.0f;
+                    for (float& sc : scores) { sc = std::exp(sc - best); sum += sc; }
+                    const float invSum = 1.0f / sum;
 
-                // the gate sits in the back half of this head's query row
-                if (spec.attnOutputGate) {
-                    const float* g = qh + D;
-                    for (size_t d = 0; d < D; ++d) o[d] *= sigmoidOf(g[d]);
+                    float* o = &attn[t * QW + head * D];
+                    std::fill(o, o + D, 0.0f);
+                    for (size_t n = 0; n < chosen.size(); ++n) {
+                        const float w = scores[n] * invSum;
+                        const float* vh = &cache.values[layer][chosen[n] * KW + kvHead * D];
+                        for (size_t d = 0; d < D; ++d) o[d] += w * vh[d];
+                    }
                 }
             }
         }
+
+        if (spec.attnOutputGate) for (size_t t = 0; t < count; ++t)
+            for (size_t head = 0; head < cfg.nHead; ++head) {
+                const float* g = &q[(t * cfg.nHead + head) * qStride + D];
+                float* o = &attn[(t * cfg.nHead + head) * D];
+                for (size_t d = 0; d < D; ++d) o[d] *= sigmoidOf(g[d]);
+            }
 
         apply(attn.data(), L.o, out, count);
         if (trace) trace->add(tag + "attnout", out, count * cfg.hidden);
@@ -4447,6 +4461,9 @@ struct LocalModel {
                     break;
             }
 
+            mark(L.mixer == MixerKind::LatentAttention ? LocalProfile::Latent
+                : L.mixer == MixerKind::KimiDelta || L.mixer == MixerKind::GatedDeltaNet ? LocalProfile::Delta
+                : LocalProfile::Attention);
             if (gatedStreams)  gatedExpand(x.data(), proj.data(), post.data(), count);
             else if (S > 1)    hcExpand(x.data(), proj.data(), post.data(), comb.data(), count);
             else               for (size_t i = 0; i < count * H; ++i) x[i] += proj[i];
@@ -4489,6 +4506,7 @@ struct LocalModel {
                 if (trace) trace->add(tag + "mlpout", proj.data(), count * H);
             }
 
+            mark(LocalProfile::MLP);
             if (gatedStreams)  gatedExpand(x.data(), proj.data(), post.data(), count);
             else if (S > 1)    hcExpand(x.data(), proj.data(), post.data(), comb.data(), count);
             else               for (size_t i = 0; i < count * H; ++i) x[i] += proj[i];
@@ -4499,6 +4517,7 @@ struct LocalModel {
 
         /* the streams end as their plain mean, then the usual final norm -
            or, in Qwen4, collapsed by a last gated residual with no norm after */
+        mark(LocalProfile::Other);
         std::vector<float> lastIn(H, 0.0f), last(H);
         const float* lastRow = &x[(count - 1) * S * H];
         if (gatedStreams)
