@@ -242,16 +242,18 @@ static void testMatmulQuant(size_t M, size_t K, size_t N, ai::quant::Type type) 
         ai::quant::dequantRow(q, row, decoded.data() + row * K);
     ai::kernels::matmulNT(A.data(), decoded.data(), host.data(), M, K, N);
 
-    const size_t codeBytes = (type == ai::quant::Type::Q4) ? N * K / 2 : N * K;
+    const size_t codeBytes = N * q.rowBytes();
     ai::gpu::BufferRef codes  = ai::gpu::upload(q.quants.get(), codeBytes);
     ai::gpu::BufferRef scales = ai::gpu::upload(q.scales.get(),
                                                 N * q.blocksPerRow() * sizeof(float));
     if (!codes || !scales) { check("quant upload", false); return; }
 
-    if (type == ai::quant::Type::Q4)
-        ai::gpu::matmulNTQ4(A.data(), *codes, *scales, device.data(), M, K, N);
-    else
-        ai::gpu::matmulNTQ8(A.data(), *codes, *scales, device.data(), M, K, N);
+    switch (type) {
+        case ai::quant::Type::Q4: ai::gpu::matmulNTQ4(A.data(), *codes, *scales, device.data(), M, K, N); break;
+        case ai::quant::Type::Q3: ai::gpu::matmulNTQ3(A.data(), *codes, *scales, device.data(), M, K, N); break;
+        case ai::quant::Type::Q2: ai::gpu::matmulNTQ2(A.data(), *codes, *scales, device.data(), M, K, N); break;
+        default:                  ai::gpu::matmulNTQ8(A.data(), *codes, *scales, device.data(), M, K, N); break;
+    }
 
     const Diff d = compare(host, device);
     char label[160];
@@ -273,6 +275,10 @@ static void testKernels() {
     testMatmulQuant(1, 4096, 4096,  ai::quant::Type::Q4);
     testMatmulQuant(1, 4096, 12288, ai::quant::Type::Q4);
     testMatmulQuant(1, 1536, 1024,  ai::quant::Type::Q4);
+    testMatmulQuant(1, 4096, 4096,  ai::quant::Type::Q3);
+    testMatmulQuant(1, 1536, 1024,  ai::quant::Type::Q3);
+    testMatmulQuant(1, 4096, 4096,  ai::quant::Type::Q2);
+    testMatmulQuant(1, 1536, 1024,  ai::quant::Type::Q2);
 
     section("prefill (M > 1)");
     note("multirow prompts, including partial tiles");
@@ -287,6 +293,10 @@ static void testKernels() {
     testMatmulQuant(1, 32, 1, ai::quant::Type::Q4);
     testMatmulQuant(9, 96, 13, ai::quant::Type::Q4);
     testMatmulQuant(35, 96, 37, ai::quant::Type::Q8);
+    testMatmulQuant(37, 1024, 2048, ai::quant::Type::Q3);
+    testMatmulQuant(9, 96, 13, ai::quant::Type::Q3);
+    testMatmulQuant(37, 1024, 2048, ai::quant::Type::Q2);
+    testMatmulQuant(1, 32, 1, ai::quant::Type::Q2);
     testConcurrentCalls();
 }
 
@@ -581,7 +591,8 @@ static void testEndToEnd(const std::string& directory) {
 static void testHostAgainstDevice(const std::string& directory) {
     section("CPU and GPU on the same codes");
 
-    const ai::quant::Type TYPES[2] = { ai::quant::Type::Q8, ai::quant::Type::Q4 };
+    const ai::quant::Type TYPES[4] = { ai::quant::Type::Q8, ai::quant::Type::Q4,
+                                       ai::quant::Type::Q3, ai::quant::Type::Q2 };
 
     for (ai::quant::Type type : TYPES) {
         ai::LocalModel model;
@@ -609,10 +620,7 @@ static void testHostAgainstDevice(const std::string& directory) {
             const auto& w = model.lmHead.q;
             ai::kernels::Pool::instance().run(w.outDim, [&](size_t begin, size_t end) {
                 for (size_t row = begin; row < end; ++row) {
-                    const float* scales = w.scales.get() + row * w.blocksPerRow();
-                    cpuLogits[row] = w.type == ai::quant::Type::Q4
-                        ? ai::quant::dotQ4(hidden->data(), w.quants.get() + row * w.inDim / 2, scales, w.inDim)
-                        : ai::quant::dotQ8(hidden->data(), w.quants.get() + row * w.inDim, scales, w.inDim);
+                    cpuLogits[row] = ai::quant::dotFloatRow(hidden->data(), w, row);
                 }
             });
         }

@@ -1,4 +1,5 @@
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <chrono>
 #include <cstdio>
@@ -332,6 +333,66 @@ void gemvQ4(const float* __restrict__ A, const uint8_t* __restrict__ B,
     if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
+/*
+    Q3 and Q2: asymmetric codes, w = minimum + scale * code, with the f16
+    scale in the low half of the block's 32-bit slot and the f16 minimum in
+    the high half. Per block that is
+        scale * sum(x * code) + minimum * sum(x)
+    so the offset costs one extra running sum, not a multiply per weight.
+
+    Q2 is 8 bytes a block: byte j holds codes j, j+8, j+16, j+24 at bits
+    0, 2, 4, 6. Q3 adds a 32-bit word after those eight bytes whose bit w is
+    code w's third bit, 12 bytes a block. Neither is 16-byte aligned per
+    block (Q3 is not even 4-byte aligned past the first), so they are read
+    a byte at a time; at 8-12 bytes per 32 weights the kernel is nowhere
+    near bandwidth-bound on the decode anyway.
+*/
+template <int BITS>
+__global__ __launch_bounds__(BLOCK)
+void gemvLow(const float* __restrict__ A, const uint8_t* __restrict__ B,
+             const uint32_t* __restrict__ slots, float* __restrict__ C,
+             int K, int N) {
+    const int j = blockIdx.x;
+    const int i = blockIdx.y;
+    const int blocks = K / 32;
+    constexpr int BYTES = 4 * BITS;
+
+    const uint8_t*  w = B + static_cast<size_t>(j) * blocks * BYTES;
+    const uint32_t* s = slots + static_cast<size_t>(j) * blocks;
+    const float*    a = A + static_cast<size_t>(i) * K;
+
+    float acc = 0.0f;
+
+    for (int b = threadIdx.x; b < blocks; b += BLOCK) {
+        const uint8_t* in = w + static_cast<size_t>(b) * BYTES;
+        const float*   x  = a + b * 32;
+        unsigned high = 0;
+        if (BITS == 3)
+            high = unsigned(in[8]) | (unsigned(in[9]) << 8)
+                 | (unsigned(in[10]) << 16) | (unsigned(in[11]) << 24);
+
+        float weighted = 0.0f, plain = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const unsigned byte = in[k];
+            for (int g = 0; g < 4; ++g) {
+                const int idx = g * 8 + k;
+                unsigned code = (byte >> (2 * g)) & 3u;
+                if (BITS == 3) code |= ((high >> idx) & 1u) << 2;
+                weighted += x[idx] * float(code);
+                plain    += x[idx];
+            }
+        }
+
+        const uint32_t slot = s[b];
+        const float scale   = __half2float(__ushort_as_half(static_cast<unsigned short>(slot & 0xFFFFu)));
+        const float minimum = __half2float(__ushort_as_half(static_cast<unsigned short>(slot >> 16)));
+        acc += scale * weighted + minimum * plain;
+    }
+
+    const float total = blockSum(acc);
+    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
+}
+
 __global__ __launch_bounds__(BLOCK)
 void gemvF32Vec(const float* __restrict__ A, const float* __restrict__ B,
                 float* __restrict__ C, int K, int N) {
@@ -596,6 +657,44 @@ AI_GPU_ABI void aigpu_matmul_nt_q4(const float* a, const void* b,
         hipLaunchKernelGGL(gemvQ4, grid, dim3(BLOCK),
                            0, 0, dA, codes, rows, dC, kk, nn);
     });
+}
+
+template <int BITS>
+static void matmulLow(const float* a, const void* b, const void* scales, float* c,
+                      uint64_t m, uint64_t k, uint64_t n) {
+    if (!b || !scales) return;
+
+    const size_t M = static_cast<size_t>(m);
+    const size_t K = static_cast<size_t>(k);
+    const size_t N = static_cast<size_t>(n);
+
+    if (K % 32 != 0) {
+        Context::instance().error = BITS == 3 ? "Q3 needs K divisible by 32" : "Q2 needs K divisible by 32";
+        return;
+    }
+
+    const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M));
+    const int  kk = static_cast<int>(K);
+    const int  nn = static_cast<int>(N);
+    const uint8_t*  codes = static_cast<const uint8_t*>(b);
+    const uint32_t* rows  = static_cast<const uint32_t*>(scales);
+
+    dispatch(a, c, M, K, N, [&](float* dA, float* dC) {
+        hipLaunchKernelGGL(gemvLow<BITS>, grid, dim3(BLOCK),
+                           0, 0, dA, codes, rows, dC, kk, nn);
+    });
+}
+
+AI_GPU_ABI void aigpu_matmul_nt_q3(const float* a, const void* b,
+                                   const void* scales, float* c,
+                                   uint64_t m, uint64_t k, uint64_t n) {
+    matmulLow<3>(a, b, scales, c, m, k, n);
+}
+
+AI_GPU_ABI void aigpu_matmul_nt_q2(const float* a, const void* b,
+                                   const void* scales, float* c,
+                                   uint64_t m, uint64_t k, uint64_t n) {
+    matmulLow<2>(a, b, scales, c, m, k, n);
 }
 
 AI_GPU_ABI void aigpu_matmul_nt(const float* a, const void* b, float* c,

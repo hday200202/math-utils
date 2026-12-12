@@ -316,7 +316,7 @@ static void testPoolAndRows() {
     for (size_t i = 0; i < N * K; ++i) codes[i] = static_cast<uint8_t>(rng.randDouble(0.0, 1.0) * 255) & 0xF7;
     std::shared_ptr<float[]> scales(new float[2 * 4]{1, 2, 3, 4, 0.5f, 0.25f, 2, 8});
 
-    std::vector<ai::Weight> forms(5);
+    std::vector<ai::Weight> forms(7);
     forms[0].f32 = ai::Tensor<float>({N, K});
     std::copy(w.begin(), w.end(), forms[0].f32.ptr);
     forms[1].bf16 = ai::Tensor<uint16_t>({N, K});
@@ -324,7 +324,9 @@ static void testPoolAndRows() {
     forms[2].q = ai::quant::quantize(bf.data(), N, K, ai::quant::Type::Q8);
     forms[3].q = ai::quant::quantize(bf.data(), N, K, ai::quant::Type::Q4);
     forms[4].f8 = ai::quant::makeFp8(codes, N, K, scales, 2, 4);
-    const char* names[] = {"f32", "bf16", "q8", "q4", "fp8"};
+    forms[5].q = ai::quant::quantize(bf.data(), N, K, ai::quant::Type::Q3);
+    forms[6].q = ai::quant::quantize(bf.data(), N, K, ai::quant::Type::Q2);
+    const char* names[] = {"f32", "bf16", "q8", "q4", "fp8", "q3", "q2"};
 
     /* quantised weights multiply int8 activations when one row comes
        through, so rowDot is handed the same int8 copy the matmul makes */
@@ -1039,6 +1041,63 @@ static void testQuantDotProducts() {
         }
     }
     check("activation codes match scalar lround, including zeros and half-way ties", roundingOK);
+
+    /* Q3 / Q2: codes are generated first and the reference works from
+       them directly, so it does not lean on the unpacker it is checking */
+    for (size_t bits : {size_t(3), size_t(2)}) {
+        bool packOK = true, intOK = true, floatOK = true;
+        const int top = (1 << bits) - 1;
+        for (size_t n : {size_t(32), size_t(96), size_t(160), size_t(4096)}) {
+            const size_t blocks = n / 32, blockBytes = 4 * bits;
+            std::vector<uint8_t> codes(n), packed(blocks * blockBytes + 1);
+            std::vector<int8_t> a(n + 1);
+            std::vector<float> as(blocks), slots(blocks + 1), x(n);
+            for (unsigned pattern = 0; pattern < 4; ++pattern) {
+                for (size_t i = 0; i < n; ++i) {
+                    codes[i] = uint8_t((i * 13 + pattern * 7 + i / 5) % size_t(top + 1));
+                    a[i + 1] = int8_t(int((i * 73 + pattern * 19) % 255) - 127);
+                    x[i] = std::sin(float(i) * 0.37f + float(pattern)) * 2.0f;
+                }
+                for (size_t b = 0; b < blocks; ++b) {
+                    ai::quant::packLowBlock(codes.data() + b * 32, bits, packed.data() + 1 + b * blockBytes);
+                    uint8_t back[32];
+                    ai::quant::unpackLowBlock(packed.data() + 1 + b * blockBytes, bits, back);
+                    packOK &= std::memcmp(back, codes.data() + b * 32, 32) == 0;
+                    as[b] = b % 5 == pattern ? 0.0f : 0.004f * float(1 + b % 9);
+                    slots[b + 1] = ai::quant::packScaleMin(0.01f * float(1 + b % 7),
+                                                           -0.03f * float(1 + b % 5) + (b % 3 == 0 ? 0.05f : 0.0f));
+                }
+                double refInt = 0, refFloat = 0, sizeInt = 0, sizeFloat = 0;
+                for (size_t b = 0; b < blocks; ++b) {
+                    float scale, minimum;
+                    ai::quant::unpackScaleMin(slots[b + 1], scale, minimum);
+                    for (size_t j = 0; j < 32; ++j) {
+                        const double w = double(minimum) + double(scale) * double(codes[b * 32 + j]);
+                        const double ia = double(a[1 + b * 32 + j]) * double(as[b]);
+                        refInt += ia * w;            sizeInt += std::fabs(ia * w);
+                        refFloat += x[b * 32 + j] * w; sizeFloat += std::fabs(x[b * 32 + j] * w);
+                    }
+                }
+                const ai::quant::ActivationView view{a.data() + 1, as.data()};
+                const int8_t* w = reinterpret_cast<const int8_t*>(packed.data() + 1);
+                const float gotInt = ai::quant::dotLowQ8(view, w, slots.data() + 1, n, bits);
+                const float gotFloat = ai::quant::dotLow(x.data(), w, slots.data() + 1, n, bits);
+                intOK &= std::fabs(double(gotInt) - refInt) <= 2e-6 * std::max(1.0, sizeInt);
+                floatOK &= std::fabs(double(gotFloat) - refFloat) <= 2e-6 * std::max(1.0, sizeFloat);
+            }
+        }
+        const std::string name = bits == 3 ? "Q3" : "Q2";
+        check(name + " packs and unpacks every code", packOK);
+        check(name + " integer dot agrees with a wide scalar reference, offsets included", intOK);
+        check(name + " float dot agrees with a wide scalar reference", floatOK);
+    }
+
+    check("f16 conversion round-trips exactly representable values", [] {
+        for (float v : {0.0f, -0.0f, 1.0f, -2.5f, 65504.0f, 6.103515625e-05f, 5.9604645e-08f, 0.333251953125f})
+            if (ai::quant::fromHalf(ai::quant::toHalf(v)) != v) return false;
+        return ai::quant::fromHalf(ai::quant::toHalf(1.0f + 1.0f / 4096.0f)) == 1.0f   // tie to even
+            && ai::quant::fromHalf(ai::quant::toHalf(1e6f)) == INFINITY;
+    }());
 }
 
 static void testQuantRoundTrip() {
@@ -1089,6 +1148,83 @@ static void testQuantRoundTrip() {
     }());
     check("q4 is under a third of bfloat16",
           ai::quant::bytesPerWeight(ai::quant::Type::Q4) < 2.0 / 3.0);
+    check("q3 is half a byte per weight and q2 three eighths",
+          ai::quant::bytesPerWeight(ai::quant::Type::Q3) == 0.5
+       && ai::quant::bytesPerWeight(ai::quant::Type::Q2) == 0.375);
+
+    /*
+        Q3 and Q2 clip outliers on purpose, so "within one step" is the
+        wrong bar for them. On weights shaped like a real matrix's - normal,
+        with the odd outlier - the RMS error must fall in a sensible band
+        and order the types by their width.
+    */
+    const size_t rows = 64, cols = 512;
+    math::random::Random rng(11);
+    std::vector<uint16_t> normal(rows * cols);
+    std::vector<float> wide(rows * cols);
+    for (size_t i = 0; i < normal.size(); ++i) {
+        float v = static_cast<float>(rng.normal(0.0, 0.02));
+        if (i % 97 == 0) v *= 6.0f;
+        normal[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+        wide[i] = std::bit_cast<float>(uint32_t(normal[i]) << 16);
+    }
+    double power = 0.0;
+    for (float v : wide) power += double(v) * v;
+    const auto relative = [&](ai::quant::Type t) {
+        const ai::quant::QuantTensor q = ai::quant::quantize(normal.data(), rows, cols, t);
+        if (!q.valid() || q.byteCount() != size_t(double(rows * cols) * ai::quant::bytesPerWeight(t))) return 1e9;
+        std::vector<float> back(cols);
+        double error = 0.0;
+        for (size_t r = 0; r < rows; ++r) {
+            ai::quant::dequantRow(q, r, back.data());
+            for (size_t c = 0; c < cols; ++c) {
+                const double d = double(back[c]) - wide[r * cols + c];
+                error += d * d;
+            }
+        }
+        return std::sqrt(error / power);
+    };
+    const double e4 = relative(ai::quant::Type::Q4), e3 = relative(ai::quant::Type::Q3),
+                 e2 = relative(ai::quant::Type::Q2);
+    char line[200];
+    std::snprintf(line, sizeof(line), "relative RMS error orders by width: q4 %.3f < q3 %.3f < q2 %.3f",
+                  e4, e3, e2);
+    check(line, e4 < e3 && e3 < e2 && e3 < 0.25 && e2 < 0.5);
+
+    /* the alternating fit must beat a plain min..max grid, or it is not
+       earning its keep */
+    {
+        float block[32];
+        double fitted = 0.0, plain = 0.0;
+        for (size_t b = 0; b < rows * cols / 32; ++b) {
+            for (size_t j = 0; j < 32; ++j) block[j] = wide[b * 32 + j];
+            uint8_t codes[32];
+            float scale, minimum;
+            ai::quant::unpackScaleMin(ai::quant::quantizeLowBlock(block, 7, codes), scale, minimum);
+            const float lo = *std::min_element(block, block + 32), hi = *std::max_element(block, block + 32);
+            const float step = (hi - lo) / 7.0f;
+            for (size_t j = 0; j < 32; ++j) {
+                const double f = minimum + scale * codes[j] - block[j];
+                const float c = step > 0 ? std::round((block[j] - lo) / step) : 0.0f;
+                const double p = lo + step * c - block[j];
+                fitted += f * f; plain += p * p;
+            }
+        }
+        check("the fitted Q3 grid beats a plain min..max grid", fitted < plain);
+    }
+
+    {
+        float flat[32], zero[32] = {};
+        for (float& v : flat) v = 0.125f;
+        uint8_t codes[32];
+        float scale, minimum;
+        ai::quant::unpackScaleMin(ai::quant::quantizeLowBlock(flat, 3, codes), scale, minimum);
+        bool exact = true;
+        for (size_t j = 0; j < 32; ++j) exact &= minimum + scale * codes[j] == 0.125f;
+        ai::quant::unpackScaleMin(ai::quant::quantizeLowBlock(zero, 7, codes), scale, minimum);
+        for (size_t j = 0; j < 32; ++j) exact &= minimum + scale * codes[j] == 0.0f;
+        check("constant and all-zero blocks reconstruct exactly", exact);
+    }
 }
 
 
@@ -1235,6 +1371,77 @@ static void testQwen3Next(const std::string& dir, const std::string& oracleDir) 
     testCache(model, ids);
 }
 
+
+/*
+    testLowBitModel(dir):
+    - a whole forward pass with Q3 and Q2 weights, against bfloat16. The tiny
+      checkpoints are below the loader's size threshold for quantising, so
+      the projections a real load would quantise are converted here
+      instead, after loading. They also have random weights, which quantise
+      worse than trained ones, so the bar is the logits' direction (cosine
+      similarity) rather than the chosen token
+*/
+static void testLowBitModel(const std::string& dir) {
+    section("q3 / q2 model");
+    if (!fs::exists(dir + "/config.json")) {
+        std::cout << "    skipped: no model at " << dir << std::endl;
+        return;
+    }
+    ai::LocalModel ref;
+    if (!ref.load(dir)) { check("the reference model loads", false); return; }
+    std::vector<size_t> ids;
+    for (size_t i = 0; i < 9; ++i) ids.push_back((i * 37 + 5) % ref.cfg.vocab);
+    ai::LocalCache rc; rc.resize(ref.cfg, 32);
+    std::vector<float> refLogits(ref.cfg.vocab);
+    ref.forward(ids.data(), ids.size(), 0, rc, refLogits.data());
+
+    const auto cosine = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double ab = 0, aa = 0, bb = 0;
+        for (size_t i = 0; i < a.size(); ++i) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; }
+        return ab / std::sqrt(aa * bb + 1e-30);
+    };
+
+    for (ai::quant::Type t : {ai::quant::Type::Q3, ai::quant::Type::Q2}) {
+        const std::string name = ai::quant::typeName(t);
+        ai::LocalModel m;
+        if (!m.load(dir)) { check(name + ": the model loads", false); continue; }
+
+        size_t converted = 0;
+        const auto convert = [&](ai::Weight& w) {
+            if (w.isQuant() || w.inDim % ai::quant::BLOCK) return;
+            if (w.isBF16() && w.bf16.isContiguous())
+                w.q = ai::quant::quantize(w.bf16.ptr, w.outDim, w.inDim, t);
+            else if (!w.isBF16() && w.f32.storage && w.f32.isContiguous())
+                w.q = ai::quant::quantize(w.f32.ptr, w.outDim, w.inDim, t);
+            if (w.isQuant()) ++converted;
+        };
+        convert(m.lmHead);
+        for (ai::LocalLayer& L : m.layers) {
+            for (ai::Weight* w : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down,
+                                  &L.linQKV, &L.linZ, &L.linOut,
+                                  &L.shared.gate, &L.shared.up, &L.shared.down}) convert(*w);
+            for (ai::Expert& e : L.experts) { convert(e.gate); convert(e.up); convert(e.down); }
+        }
+        check(name + ": the projections are quantised (" + std::to_string(converted) + ")", converted > 10);
+
+        /* the prompt as one batch (float activations, tiled) and then token
+           by token (int8 activations, row dots) must agree with each other */
+        ai::LocalCache qc; qc.resize(m.cfg, 32);
+        std::vector<float> batch(m.cfg.vocab), step(m.cfg.vocab);
+        m.forward(ids.data(), ids.size(), 0, qc, batch.data());
+        ai::LocalCache sc; sc.resize(m.cfg, 32);
+        for (size_t i = 0; i < ids.size(); ++i) m.forward(&ids[i], 1, i, sc, step.data());
+
+        bool finite = true;
+        for (float v : batch) finite &= std::isfinite(v);
+        const double toRef = cosine(batch, refLogits), toStep = cosine(batch, step);
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s logits track bfloat16 (cosine %.4f)", name.c_str(), toRef);
+        check(line, finite && toRef > (t == ai::quant::Type::Q3 ? 0.9 : 0.7));
+        std::snprintf(line, sizeof(line), "%s prompt and step-by-step decode agree (cosine %.5f)", name.c_str(), toStep);
+        check(line, toStep > 0.99);
+    }
+}
 
 /*
     testQwen4(dir, oracleDir):
@@ -1612,6 +1819,8 @@ int main(int argc, char** argv) {
         testPerturbed(argc > 5 ? argv[5] : "models/tiny-qwen3next");
         testPerturbed(qwenDir);
         testQuantModel(qwenDir);
+        testLowBitModel(argc > 5 ? argv[5] : "models/tiny-qwen3next");
+        testLowBitModel(argc > 7 ? argv[7] : "models/tiny-qwen4");
     } else {
         std::cout << "\nUnit mode: checkpoint/oracle integration tests were not run.\n";
     }

@@ -1148,7 +1148,7 @@ struct LocalConfig {
       GPU cannot take is not a special case anywhere - each one falls back
       to the CPU by itself
 */
-enum class DevDType { None, F32, BF16, Q8, Q4 };
+enum class DevDType { None, F32, BF16, Q8, Q4, Q3, Q2 };
 
 
 /*
@@ -1192,8 +1192,7 @@ struct Weight {
 
     /* the codes, without the scales that go with them */
     size_t quantCodeBytes() const {
-        const size_t weights = q.outDim * q.inDim;
-        return (q.type == quant::Type::Q4) ? weights / 2 : weights;
+        return q.outDim * q.rowBytes();
     }
     size_t quantScaleBytes() const {
         return q.outDim * q.blocksPerRow() * sizeof(float);
@@ -1232,6 +1231,12 @@ inline void apply(const float* x, const Weight& W, float* out, size_t rows,
         switch (W.devType) {
             case DevDType::Q4:
                 gpu::matmulNTQ4(x, *W.dev, *W.devScales, out, rows, W.inDim, W.outDim);
+                break;
+            case DevDType::Q3:
+                gpu::matmulNTQ3(x, *W.dev, *W.devScales, out, rows, W.inDim, W.outDim);
+                break;
+            case DevDType::Q2:
+                gpu::matmulNTQ2(x, *W.dev, *W.devScales, out, rows, W.inDim, W.outDim);
                 break;
             case DevDType::Q8:
                 gpu::matmulNTQ8(x, *W.dev, *W.devScales, out, rows, W.inDim, W.outDim);
@@ -2830,7 +2835,12 @@ struct LocalModel {
                    quant::quantize guarantees by refusing anything else */
                 buffer = gpu::upload(w.q.quants.get(), w.quantCodeBytes());
                 scales = buffer ? gpu::upload(w.q.scales.get(), w.quantScaleBytes()) : nullptr;
-                type   = (w.q.type == quant::Type::Q4) ? DevDType::Q4 : DevDType::Q8;
+                switch (w.q.type) {
+                    case quant::Type::Q4: type = DevDType::Q4; break;
+                    case quant::Type::Q3: type = DevDType::Q3; break;
+                    case quant::Type::Q2: type = DevDType::Q2; break;
+                    default:              type = DevDType::Q8; break;
+                }
             } else if (w.isBF16()) {
                 buffer = gpu::upload(host, w.deviceBytes());
                 type   = DevDType::BF16;
@@ -4027,11 +4037,7 @@ struct LocalModel {
         } else if (W.isQuant() && xq) {
             v = quant::dotQuantRow(*xq, W.q, row);
         } else if (W.isQuant()) {
-            const size_t blocks = K / quant::BLOCK;
-            const bool   q4     = W.q.type == quant::Type::Q4;
-            const int8_t* q     = W.q.quants.get() + row * (q4 ? K / 2 : K);
-            const float*  s     = W.q.scales.get() + row * blocks;
-            v = q4 ? quant::dotQ4(x, q, s, K) : quant::dotQ8(x, q, s, K);
+            v = quant::dotFloatRow(x, W.q, row);
         } else if (W.isBF16()) {
             v = kernels::dotBF16(x, W.bf16.ptr + row * K, K);
         } else {

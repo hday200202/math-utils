@@ -3,7 +3,13 @@
 using namespace metal;
 
 // Specialize at pipeline creation: no dtype branch in the inner loops.
-constant ushort format [[function_constant(0)]]; // F32, BF16, Q8, Q4
+constant ushort format [[function_constant(0)]]; // F32, BF16, Q8, Q4, Q3, Q2
+
+// Q3/Q2: a block's slot holds an f16 scale (low half) and f16 minimum (high)
+inline float2 scale_min(device const float* scales, ulong at) {
+    const uint slot = as_type<uint>(scales[at]);
+    return float2(float(as_type<half>(ushort(slot & 0xFFFFu))), float(as_type<half>(ushort(slot >> 16))));
+}
 struct Shape { uint m, k, n; };
 
 inline float weight(device const uchar* b, device const float* scales,
@@ -11,6 +17,17 @@ inline float weight(device const uchar* b, device const float* scales,
     const ulong at = ulong(row) * k + col;
     if (format == 0) return reinterpret_cast<device const float*>(b)[at];
     if (format == 1) return as_type<float>(uint(reinterpret_cast<device const ushort*>(b)[at]) << 16);
+    if (format >= 4) {
+        // byte w%8 holds code w's low two bits at 2*(w/8); Q3 keeps the
+        // third bits in a little-endian word after those eight bytes
+        const uint w = col % 32, bytes = format == 4 ? 12 : 8;
+        const ulong block = ulong(row) * (k / 32) + col / 32;
+        device const uchar* in = b + block * bytes;
+        uint code = (uint(in[w % 8]) >> (2 * (w / 8))) & 3u;
+        if (format == 4) code |= ((uint(in[8 + w / 8]) >> (w % 8)) & 1u) << 2;
+        const float2 sm = scale_min(scales, block);
+        return sm.y + sm.x * float(code);
+    }
     const float scale = scales[ulong(row) * (k / 32) + col / 32];
     if (format == 2) return float(reinterpret_cast<device const char*>(b)[at]) * scale;
     const uchar p = b[ulong(row) * (k / 2) + (col / 32) * 16 + col % 16];
@@ -19,6 +36,30 @@ inline float weight(device const uchar* b, device const float* scales,
 
 inline float row_product(device const float* a, device const uchar* b,
     device const float* scales, uint k, uint row, uint lane) {
+    if (format >= 4) {
+        // Four lanes per block, lane g taking weights 8g..8g+7: they all sit
+        // at shift 2g of bytes 0..7, and their third bits in byte 8+g.
+        const uint g = lane % 4, bytes = format == 4 ? 12 : 8;
+        float sum = 0;
+        for (uint block = lane / 4; block < k / 32; block += 8) {
+            const ulong at = ulong(row) * (k / 32) + block;
+            device const uchar* in = b + at * bytes;
+            uint4 c0 = (uint4(in[0], in[1], in[2], in[3]) >> (2 * g)) & 3u;
+            uint4 c1 = (uint4(in[4], in[5], in[6], in[7]) >> (2 * g)) & 3u;
+            if (format == 4) {
+                const uint h = in[8 + g];
+                c0 |= ((uint4(h) >> uint4(0, 1, 2, 3)) & 1u) << 2;
+                c1 |= ((uint4(h) >> uint4(4, 5, 6, 7)) & 1u) << 2;
+            }
+            const float4 x0 = *reinterpret_cast<device const float4*>(a + block * 32 + g * 8);
+            const float4 x1 = *reinterpret_cast<device const float4*>(a + block * 32 + g * 8 + 4);
+            const float2 sm = scale_min(scales, at);
+            const float4 xs = x0 + x1;
+            sum += sm.x * (dot(x0, float4(c0)) + dot(x1, float4(c1)))
+                 + sm.y * ((xs.x + xs.y) + (xs.z + xs.w));
+        }
+        return simd_sum(sum);
+    }
     if (format == 3) {
         // Each lane loads four packed bytes once and consumes BOTH nibble
         // halves. A SIMD group covers eight complete blocks per iteration,

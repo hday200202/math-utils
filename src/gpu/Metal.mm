@@ -26,7 +26,7 @@ struct Context {
     std::mutex gate;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> vec[4], matrix[4], multi[4];
+    id<MTLComputePipelineState> vec[6], matrix[6], multi[6];  // F32, BF16, Q8, Q4, Q3, Q2
     id<MTLComputePipelineState> dense[8];
     id<MTLBuffer> input, output, dummy;
     uint64_t allocated = 0;
@@ -57,7 +57,7 @@ struct Context {
                 descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
                 return [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&issue];
             };
-            for (uint16_t type = 0; type < 4; ++type) {
+            for (uint16_t type = 0; type < 6; ++type) {
                 MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
                 [constants setConstantValue:&type type:MTLDataTypeUShort atIndex:0];
                 for (int tiled = 0; tiled < 2; ++tiled) {
@@ -109,6 +109,18 @@ uint64_t product(uint64_t a, uint64_t b) {
     return a * b;
 }
 
+// bytes of weight storage for `elements` weights of a format index
+uint64_t codeBytes(uint32_t type, uint64_t elements) {
+    switch (type) {
+        case 0:  return product(elements, 4);
+        case 1:  return product(elements, 2);
+        case 3:  return elements / 2;
+        case 4:  return product(elements / 8, 3);
+        case 5:  return elements / 4;
+        default: return elements;
+    }
+}
+
 void matmul(const float* a, const void* weight, const void* scales, float* out,
             uint64_t m, uint64_t k, uint64_t n, unsigned type) {
     if (!m || !n) return;
@@ -126,7 +138,7 @@ void matmul(const float* a, const void* weight, const void* scales, float* out,
         const Buffer& b = *static_cast<const Buffer*>(weight);
         const Buffer* s = static_cast<const Buffer*>(scales);
         const uint64_t codes = product(n, k);
-        const uint64_t expected = type == 3 ? codes / 2 : product(codes, type == 0 ? 4 : type == 1 ? 2 : 1);
+        const uint64_t expected = codeBytes(type, codes);
         if (b.bytes < expected || (s && s->bytes < product(codes / 32, 4))) fail("weight or scale buffer too small");
         const uint64_t inputBytes = product(product(m, k), 4), outputBytes = product(product(m, n), 4);
         if (!ctx.grow(ctx.input, inputBytes) || !ctx.grow(ctx.output, outputBytes)) fail(ctx.error);
@@ -170,12 +182,12 @@ struct DenseWeight {
     id<MTLBuffer> bias;
     uint32_t type, inDim, outDim;
     explicit DenseWeight(const AiGpuDenseWeight& w) : type(w.type), inDim(w.inDim), outDim(w.outDim) {
-        if (!w.codes || type > 3 || !inDim || !outDim || inDim % 4)
+        if (!w.codes || type > 5 || !inDim || !outDim || inDim % 4)
             throw std::invalid_argument("invalid resident weight");
         codes = *static_cast<const Buffer*>(w.codes);
         scales = w.scales ? *static_cast<const Buffer*>(w.scales) : Buffer{nil, 0};
         const uint64_t elements = product(inDim, outDim);
-        const uint64_t bytes = type == 3 ? elements / 2 : product(elements, type == 0 ? 4 : type == 1 ? 2 : 1);
+        const uint64_t bytes = codeBytes(type, elements);
         if (codes.bytes < bytes || (type >= 2 && (inDim % 32 || scales.bytes < product(elements / 32, 4))))
             throw std::invalid_argument("invalid resident weight storage");
     }
@@ -455,6 +467,8 @@ void aigpu_matmul_nt(const float* a, const void* b, float* c, uint64_t m, uint64
 void aigpu_matmul_nt_bf16(const float* a, const void* b, float* c, uint64_t m, uint64_t k, uint64_t n) { matmul(a,b,nullptr,c,m,k,n,1); }
 void aigpu_matmul_nt_q8(const float* a, const void* b, const void* s, float* c, uint64_t m, uint64_t k, uint64_t n) { matmul(a,b,s,c,m,k,n,2); }
 void aigpu_matmul_nt_q4(const float* a, const void* b, const void* s, float* c, uint64_t m, uint64_t k, uint64_t n) { matmul(a,b,s,c,m,k,n,3); }
+void aigpu_matmul_nt_q3(const float* a, const void* b, const void* s, float* c, uint64_t m, uint64_t k, uint64_t n) { matmul(a,b,s,c,m,k,n,4); }
+void aigpu_matmul_nt_q2(const float* a, const void* b, const void* s, float* c, uint64_t m, uint64_t k, uint64_t n) { matmul(a,b,s,c,m,k,n,5); }
 void aigpu_synchronize() {
     // Each public dispatch is synchronous. The lock also waits for calls
     // issued by other CPU threads (for example concurrently routed experts).

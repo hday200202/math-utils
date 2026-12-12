@@ -88,7 +88,7 @@ static const char* effortInstruction(const std::string& level) {
 static void usage() {
     std::cout
         << "usage: LLM <model-dir> [--tokens N] [--temp F] [--topk N]\n"
-        << "           [--seed N] [--ctx N] [--raw] [--force] [--q8|--q4] [--prompt TEXT]\n"
+        << "           [--seed N] [--ctx N] [--raw] [--force] [--q8|--q4|--q3|--q2] [--prompt TEXT]\n"
         << "           [--system TEXT] [--no-system] [--effort low|medium|xhigh]\n"
         << "           [--random [EPS]]\n"
         << "                        with no EPS, run the topology with invented weights,\n"
@@ -97,8 +97,8 @@ static void usage() {
         << "                        draw from +/-EPS. --seed reproduces either exactly\n"
         << "\n"
         << "  --gpu        run the matmuls on the GPU. Uploads whatever the weights\n"
-        << "               already are - bfloat16, int8 or int4 - and combines with\n"
-        << "               --q8 / --q4 to fit a larger model on the card.\n"
+        << "               already are - bfloat16 or quantised - and combines with\n"
+        << "               --q8 / --q4 / --q3 / --q2 to fit a larger model on the card.\n"
         << "  --vram N     cap the GPU at N gigabytes. A model that does not fit puts\n"
         << "               as many whole layers on the card as will and runs the rest\n"
         << "               on the CPU - slower than all-GPU, but it runs.\n"
@@ -112,6 +112,9 @@ static void usage() {
         << "  --q8 / --q4  quantise the weight matrices as they load, so a model\n"
         << "               too large to hold in bfloat16 still fits. About half\n"
         << "               the size for q8, under a third for q4.\n"
+        << "  --q3 / --q2  the same at 3 or 2 bits (about a quarter and a fifth of\n"
+        << "               bfloat16). Noticeably less accurate; q2 especially is a\n"
+        << "               last resort for a model that will not fit otherwise.\n"
         << "  --load-only  load and report timings, then exit before allocating a KV cache.\n"
         << "  --profile    print loading and per-stage prompt/decode timings.\n"
         << "  --cores C    worker CPU list (hard pinning on Linux/Windows): a list such\n"
@@ -273,6 +276,8 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--q8")                 { quantType = ai::quant::Type::Q8; }
         else if (arg == "--q4")                 { quantType = ai::quant::Type::Q4; }
+        else if (arg == "--q3")                 { quantType = ai::quant::Type::Q3; }
+        else if (arg == "--q2")                 { quantType = ai::quant::Type::Q2; }
         else if (arg == "--load-only")          { loadOnly = true; }
         else if (arg == "--profile")            { profileRun = true; }
         else if (arg == "--gpu")                { useGpu = true; }
@@ -469,6 +474,14 @@ int main(int argc, char** argv) {
                 std::cout << "try --q4 ("
                           << formatBytes(ai::LocalModel::plan(
                                  modelDir, ai::quant::Type::Q4).peak())
+                          << " peak).\n";
+            else if (quantType == ai::quant::Type::Q4)
+                std::cout << "try --q3 ("
+                          << formatBytes(ai::LocalModel::plan(
+                                 modelDir, ai::quant::Type::Q3).peak())
+                          << " peak) or --q2 ("
+                          << formatBytes(ai::LocalModel::plan(
+                                 modelDir, ai::quant::Type::Q2).peak())
                           << " peak).\n";
 
             std::cout << "pass --force to try anyway.\n";

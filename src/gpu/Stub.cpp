@@ -48,6 +48,12 @@ void aigpu_matmul_nt_q8(const float*, const void*, const void*, float*,
 void aigpu_matmul_nt_q4(const float*, const void*, const void*, float*,
                         uint64_t, uint64_t, uint64_t) {}
 
+void aigpu_matmul_nt_q3(const float*, const void*, const void*, float*,
+                        uint64_t, uint64_t, uint64_t) {}
+
+void aigpu_matmul_nt_q2(const float*, const void*, const void*, float*,
+                        uint64_t, uint64_t, uint64_t) {}
+
 void aigpu_synchronize(void) {}
 
 void aigpu_counters(AiGpuCounters* out) {

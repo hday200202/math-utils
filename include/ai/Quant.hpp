@@ -43,6 +43,11 @@
         bf16   2 bytes/weight    the baseline
         Q8     1.125             int8 plus a float scale per 32
         Q4     0.625             int4 packed two per byte, same scale
+        Q3     0.5               3-bit codes, an fp16 scale AND offset per 32
+        Q2     0.375             2-bit codes, the same
+
+    Q3 and Q2 are where plain rounding stops being good enough, so they work
+    harder per block - see quantizeLowBlock.
 
     Nothing is calibrated and nothing is learned - the scale is just the
     block's largest magnitude divided by the integer range. That is enough to
@@ -56,22 +61,40 @@ namespace quant {
 /* the contraction dimension is cut into blocks of this many weights */
 constexpr size_t BLOCK = 32;
 
-enum class Type { None, Q8, Q4 };
+enum class Type { None, Q8, Q4, Q3, Q2 };
 
 inline const char* typeName(Type t) {
     switch (t) {
         case Type::Q8: return "q8";
         case Type::Q4: return "q4";
+        case Type::Q3: return "q3";
+        case Type::Q2: return "q2";
         default:       return "bf16";
     }
 }
 
-inline double bytesPerWeight(Type t) {
+/* bits of code per weight, scales aside */
+inline size_t bitsOf(Type t) {
     switch (t) {
-        case Type::Q8: return 1.0 + 4.0 / double(BLOCK);        // int8 + f32 scale
-        case Type::Q4: return 0.5 + 4.0 / double(BLOCK);        // 2 per byte + scale
-        default:       return 2.0;                              // bf16
+        case Type::Q8: return 8;
+        case Type::Q4: return 4;
+        case Type::Q3: return 3;
+        case Type::Q2: return 2;
+        default:       return 16;
     }
+}
+
+/* the two below a nibble, which store an offset as well as a scale */
+inline bool isLowBit(Type t) { return t == Type::Q3 || t == Type::Q2; }
+
+/* bytes of codes in one row of inDim weights - inDim being whole blocks */
+inline size_t rowBytes(Type t, size_t inDim) { return inDim * bitsOf(t) / 8; }
+
+inline double bytesPerWeight(Type t) {
+    if (t == Type::None) return 2.0;                            // bf16
+    /* every quantised type spends 4 bytes per block on its scale - one f32,
+       or for Q3 and Q2 an f16 scale and an f16 offset */
+    return double(bitsOf(t)) / 8.0 + 4.0 / double(BLOCK);
 }
 
 
@@ -86,19 +109,68 @@ struct QuantTensor {
     Type   type = Type::None;
     size_t outDim = 0, inDim = 0;
 
-    std::shared_ptr<int8_t[]>  quants;      // Q8: one per weight. Q4: two per byte
-    std::shared_ptr<float[]>   scales;      // outDim * (inDim / BLOCK)
+    std::shared_ptr<int8_t[]>  quants;      // Q8: one per weight. Q4: two per byte. Q3/Q2: see packLowBlock
+    std::shared_ptr<float[]>   scales;      // outDim * (inDim / BLOCK); Q3/Q2 pack an f16 scale and offset in each
 
     bool valid() const { return type != Type::None && quants != nullptr; }
 
     size_t blocksPerRow() const { return inDim / BLOCK; }
 
+    size_t rowBytes() const { return quant::rowBytes(type, inDim); }
+
     size_t byteCount() const {
-        const size_t weights = outDim * inDim;
-        const size_t q = (type == Type::Q4) ? weights / 2 : weights;
-        return q + outDim * blocksPerRow() * sizeof(float);
+        return outDim * rowBytes() + outDim * blocksPerRow() * sizeof(float);
     }
 };
+
+
+/* ========================================================================= //
+    Half precision, for Q3 and Q2's per-block scale and offset
+// ========================================================================= */
+
+/* float to IEEE binary16, rounding to nearest even */
+inline uint16_t toHalf(float value) {
+    const uint32_t f = std::bit_cast<uint32_t>(value);
+    const uint32_t sign = (f >> 16) & 0x8000u;
+    const uint32_t magnitude = f & 0x7FFFFFFFu;
+    if (magnitude >= 0x47800000u)                               // overflow, inf, nan
+        return uint16_t(sign | (magnitude > 0x7F800000u ? 0x7E00u : 0x7C00u));
+    if (magnitude < 0x38800000u) {                              // subnormal or zero
+        if (magnitude < 0x33000000u) return uint16_t(sign);
+        const uint32_t mantissa = (magnitude & 0x7FFFFFu) | 0x800000u;
+        const uint32_t shift = 126u - (magnitude >> 23);       // 14..24
+        uint32_t half = mantissa >> shift;
+        const uint32_t rest = mantissa & ((1u << shift) - 1u), mid = 1u << (shift - 1);
+        if (rest > mid || (rest == mid && (half & 1u))) ++half;
+        return uint16_t(sign | half);
+    }
+    uint32_t half = ((magnitude >> 13) - (112u << 10));
+    const uint32_t rest = magnitude & 0x1FFFu;
+    if (rest > 0x1000u || (rest == 0x1000u && (half & 1u))) ++half;
+    return uint16_t(sign | half);
+}
+
+inline float fromHalf(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t exponent = (h >> 10) & 0x1Fu, mantissa = h & 0x3FFu;
+    if (exponent == 0) {
+        const float value = std::ldexp(float(mantissa), -24);
+        return sign ? -value : value;
+    }
+    if (exponent == 31) return std::bit_cast<float>(sign | 0x7F800000u | (mantissa << 13));
+    return std::bit_cast<float>(sign | ((exponent + 112u) << 23) | (mantissa << 13));
+}
+
+/* a Q3/Q2 block's scale and offset, packed into the float slot every
+   quantised type spends per block */
+inline float packScaleMin(float scale, float minimum) {
+    return std::bit_cast<float>(uint32_t(toHalf(scale)) | (uint32_t(toHalf(minimum)) << 16));
+}
+inline void unpackScaleMin(float slot, float& scale, float& minimum) {
+    const uint32_t bits = std::bit_cast<uint32_t>(slot);
+    scale   = fromHalf(uint16_t(bits & 0xFFFFu));
+    minimum = fromHalf(uint16_t(bits >> 16));
+}
 
 
 /* ========================================================================= //
@@ -317,10 +389,116 @@ inline __m256i quantizeBlockAVX2(const float* in, float inv, int lower, int uppe
 }
 #endif
 
+/*
+    Q3 and Q2: asymmetric, x ~ minimum + scale * code with code 0..2^bits-1.
+
+    Symmetric codes waste a level at this width. Q4's -8..7 trick already
+    skews the range toward the block's extreme; with four or eight levels a
+    zero-centred grid leaves a quarter to half the codes on the side the
+    block barely uses. An offset per block lets every level land inside the
+    block's actual range, and costs nothing extra in storage: scale and
+    offset are both f16, packed into the same 32-bit slot Q8 and Q4 spend
+    on one f32 scale.
+
+    The range is not simply min..max. One outlier in 32 weights would
+    stretch every step for the other 31, so a few clipped ranges are tried,
+    each refined by alternating least squares (codes for the current
+    scale/offset, then the scale/offset that best fit those codes), and the
+    lowest squared error wins - measured after rounding scale and offset to
+    f16, which is what the kernels will actually see.
+
+    Layout of a block, BLOCK = 32 weights:
+        Q2   8 bytes   byte j holds weights j, j+8, j+16, j+24 at bits 0, 2, 4, 6
+        Q3  12 bytes   the low two bits of each code in the Q2 layout, then a
+                       little-endian uint32 whose bit w is code w's third bit
+    Both unpack to the block's 32 codes in order with a shift and a mask per
+    group of eight - a broadcast and a variable shift in SIMD - rather than
+    the bit-straddling a dense 3-bit stream would need.
+*/
+inline float quantizeLowBlock(const float* x, int levels, uint8_t* codes) {
+    float lo = x[0], hi = x[0];
+    for (size_t j = 1; j < BLOCK; ++j) { lo = std::min(lo, x[j]); hi = std::max(hi, x[j]); }
+
+    const auto encode = [&](float scale, float minimum, uint8_t* out) {
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        float error = 0.0f;
+        for (size_t j = 0; j < BLOCK; ++j) {
+            const int c = std::clamp(static_cast<int>(std::lround((x[j] - minimum) * inv)), 0, levels);
+            out[j] = static_cast<uint8_t>(c);
+            const float d = x[j] - (minimum + scale * float(c));
+            error += d * d;
+        }
+        return error;
+    };
+
+    float bestScale = 0.0f, bestMin = fromHalf(toHalf(lo)), bestError = INFINITY;
+    if (hi > lo) {
+        uint8_t trial[BLOCK];
+        for (const float keep : {1.0f, 0.94f, 0.88f, 0.8f, 0.7f}) {
+            const float centre = 0.5f * (lo + hi), half = 0.5f * (hi - lo) * keep;
+            float minimum = centre - half, scale = 2.0f * half / float(levels);
+            for (int pass = 0; pass < 4; ++pass) {
+                encode(scale, minimum, trial);
+                float sq = 0, sqq = 0, sx = 0, sqx = 0;
+                for (size_t j = 0; j < BLOCK; ++j) {
+                    const float c = trial[j];
+                    sq += c; sqq += c * c; sx += x[j]; sqx += c * x[j];
+                }
+                const float det = float(BLOCK) * sqq - sq * sq;
+                if (det <= 0.0f) break;
+                const float fitted = (float(BLOCK) * sqx - sq * sx) / det;
+                if (!(fitted > 0.0f)) break;
+                scale = fitted;
+                minimum = (sx - scale * sq) / float(BLOCK);
+            }
+            const float s16 = fromHalf(toHalf(scale)), m16 = fromHalf(toHalf(minimum));
+            const float error = encode(s16, m16, trial);
+            if (error < bestError) { bestError = error; bestScale = s16; bestMin = m16; }
+        }
+    }
+    encode(bestScale, bestMin, codes);
+    return packScaleMin(bestScale, bestMin);
+}
+
+/* 32 codes into a block's bytes, in the layout above */
+inline void packLowBlock(const uint8_t* codes, size_t bits, uint8_t* out) {
+    for (size_t j = 0; j < 8; ++j)
+        out[j] = uint8_t((codes[j] & 3) | ((codes[j + 8] & 3) << 2)
+                       | ((codes[j + 16] & 3) << 4) | ((codes[j + 24] & 3) << 6));
+    if (bits == 3) {
+        uint32_t high = 0;
+        for (size_t w = 0; w < BLOCK; ++w) high |= uint32_t((codes[w] >> 2) & 1) << w;
+        for (size_t i = 0; i < 4; ++i) out[8 + i] = uint8_t(high >> (8 * i));
+    }
+}
+
+/* and back: a block's 32 codes, 0..2^bits-1 */
+inline void unpackLowBlock(const uint8_t* in, size_t bits, uint8_t* codes) {
+    for (size_t j = 0; j < 8; ++j)
+        for (size_t k = 0; k < 4; ++k) codes[k * 8 + j] = (in[j] >> (2 * k)) & 3;
+    if (bits == 3) {
+        const uint32_t high = uint32_t(in[8]) | (uint32_t(in[9]) << 8)
+                            | (uint32_t(in[10]) << 16) | (uint32_t(in[11]) << 24);
+        for (size_t w = 0; w < BLOCK; ++w) codes[w] |= uint8_t(((high >> w) & 1) << 2);
+    }
+}
+
 template <typename Src>
 inline void quantizeRow(const Src* src, int8_t* out, float* scales,
                         size_t inDim, Type type) {
     const size_t blocks = inDim / BLOCK;
+
+    if (isLowBit(type)) {
+        const size_t bits = bitsOf(type), blockBytes = BLOCK * bits / 8;
+        float values[BLOCK];
+        uint8_t codes[BLOCK];
+        for (size_t b = 0; b < blocks; ++b) {
+            for (size_t j = 0; j < BLOCK; ++j) values[j] = widenSource(src[b * BLOCK + j]);
+            scales[b] = quantizeLowBlock(values, (1 << bits) - 1, codes);
+            packLowBlock(codes, bits, reinterpret_cast<uint8_t*>(out) + b * blockBytes);
+        }
+        return;
+    }
 
     for (size_t b = 0; b < blocks; ++b) {
         const Src* in = src + b * BLOCK;
@@ -425,8 +603,7 @@ inline QuantTensor quantize(const Src* src, size_t outDim, size_t inDim, Type ty
     out.outDim = outDim;
     out.inDim = inDim;
 
-    const size_t weights = outDim * inDim;
-    const size_t stored = (type == Type::Q4) ? weights / 2 : weights;
+    const size_t stored = outDim * rowBytes(type, inDim);
     const size_t blocks = outDim * (inDim / BLOCK);
 
     out.quants = std::shared_ptr<int8_t[]>(new int8_t[stored]);
@@ -434,7 +611,7 @@ inline QuantTensor quantize(const Src* src, size_t outDim, size_t inDim, Type ty
 
     /* rows are independent, and a large model is tens of gigabytes to
        convert - single threaded that dominates the load time */
-    const size_t rowStride = (type == Type::Q4) ? inDim / 2 : inDim;
+    const size_t rowStride = rowBytes(type, inDim);
     kernels::Pool::instance().run(outDim, [&](size_t begin, size_t end) {
         for (size_t r = begin; r < end; ++r)
             quantizeRow(src + r * inDim,
@@ -454,7 +631,7 @@ inline QuantTensor quantizeFp8(const Fp8Tensor& source, Type type) {
     QuantTensor out;
     if (!source.valid() || type == Type::None || source.inDim % BLOCK) return out;
     out.type = type; out.outDim = source.outDim; out.inDim = source.inDim;
-    const size_t stride = type == Type::Q4 ? out.inDim / 2 : out.inDim;
+    const size_t stride = out.rowBytes();
     out.quants = std::shared_ptr<int8_t[]>(new int8_t[out.outDim * stride]);
     out.scales = std::shared_ptr<float[]>(new float[out.outDim * out.blocksPerRow()]);
     kernels::Pool::instance().run(out.outDim, [&](size_t begin, size_t end) {
@@ -519,6 +696,41 @@ inline float dotQ4(const float* a, const int8_t* q, const float* scales, size_t 
 }
 
 
+/* a Q3/Q2 row against float activations: per block
+   minimum * sum(a) + scale * sum(a * code) */
+inline float dotLow(const float* a, const int8_t* q, const float* slots, size_t n, size_t bits) {
+    const size_t blockBytes = BLOCK * bits / 8;
+    const uint8_t* packed = reinterpret_cast<const uint8_t*>(q);
+    uint8_t codes[BLOCK];
+    float sum = 0.0f;
+    for (size_t b = 0; b < n / BLOCK; ++b) {
+        float scale, minimum;
+        unpackScaleMin(slots[b], scale, minimum);
+        unpackLowBlock(packed + b * blockBytes, bits, codes);
+        float plain = 0.0f, weighted = 0.0f;
+        for (size_t j = 0; j < BLOCK; ++j) {
+            plain += a[b * BLOCK + j];
+            weighted += a[b * BLOCK + j] * float(codes[j]);
+        }
+        sum += minimum * plain + scale * weighted;
+    }
+    return sum;
+}
+
+/* x . row of t for float x, whatever t's type */
+inline float dotFloatRow(const float* x, const QuantTensor& t, size_t row) {
+    const int8_t* q = t.quants.get() + row * t.rowBytes();
+    const float*  s = t.scales.get() + row * t.blocksPerRow();
+    switch (t.type) {
+        case Type::Q8: return dotQ8(x, q, s, t.inDim);
+        case Type::Q4: return dotQ4(x, q, s, t.inDim);
+        case Type::Q3: return dotLow(x, q, s, t.inDim, 3);
+        case Type::Q2: return dotLow(x, q, s, t.inDim, 2);
+        default:       return 0.0f;
+    }
+}
+
+
 /*
     dequantRange(t, row, from, length, out):
     - columns [from, from + length) of one row back to float, from and
@@ -535,6 +747,20 @@ inline void dequantRange(const QuantTensor& t, size_t row, size_t from, size_t l
         for (size_t b = first; b < last; ++b)
             for (size_t j = 0; j < BLOCK; ++j)
                 out[(b - first) * BLOCK + j] = static_cast<float>(q[b * BLOCK + j]) * scales[b];
+        return;
+    }
+
+    if (isLowBit(t.type)) {
+        const size_t bits = bitsOf(t.type), blockBytes = BLOCK * bits / 8;
+        const uint8_t* q = reinterpret_cast<const uint8_t*>(t.quants.get()) + row * t.rowBytes();
+        uint8_t codes[BLOCK];
+        for (size_t b = first; b < last; ++b) {
+            float scale, minimum;
+            unpackScaleMin(scales[b], scale, minimum);
+            unpackLowBlock(q + b * blockBytes, bits, codes);
+            for (size_t j = 0; j < BLOCK; ++j)
+                out[(b - first) * BLOCK + j] = minimum + scale * float(codes[j]);
+        }
         return;
     }
 
@@ -837,13 +1063,99 @@ inline float dotQ4Q8(ActivationView a, const int8_t* w, const float* ws, size_t 
 #endif
 }
 
-/* either, by the tensor's type */
+/*
+    the same for a Q3/Q2 row. Codes are 0..7 or 0..3, so they go through the
+    same signed byte products as any other weight; the block's offset needs
+    sum(a), which is one more product against a vector of ones:
+        a . w = sa * (scale * sum(qa * code) + minimum * sum(qa))
+*/
+#if defined(__AVX2__)
+/* a block's 32 codes, in order, as bytes */
+inline __m256i unpackLowAVX2(const uint8_t* in, size_t bits) {
+    uint64_t low;
+    std::memcpy(&low, in, 8);
+    __m256i codes = _mm256_and_si256(
+        _mm256_srlv_epi64(_mm256_set1_epi64x(static_cast<long long>(low)), _mm256_setr_epi64x(0, 2, 4, 6)),
+        _mm256_set1_epi8(3));
+    if (bits == 3) {
+        uint32_t high;
+        std::memcpy(&high, in + 8, 4);
+        // byte w takes byte w/8 of high, then keeps bit w%8 of it
+        const __m256i spread = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(high)),
+            _mm256_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3));
+        const __m256i bit = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
+        const __m256i set = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
+        codes = _mm256_or_si256(codes, _mm256_and_si256(set, _mm256_set1_epi8(4)));
+    }
+    return codes;
+}
+#endif
+
+inline float dotLowQ8(ActivationView a, const int8_t* w, const float* ws, size_t n, size_t bits) {
+    const size_t blocks = n / BLOCK, blockBytes = BLOCK * bits / 8;
+    const uint8_t* packed = reinterpret_cast<const uint8_t*>(w);
+#if defined(__AVX2__)
+    const __m256i ones = _mm256_set1_epi8(1);
+    __m256 acc = _mm256_setzero_ps();
+    for (size_t b = 0; b < blocks; ++b) {
+        float scale, minimum;
+        unpackScaleMin(ws[b], scale, minimum);
+        const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q + b * BLOCK));
+        const __m256i wv = unpackLowAVX2(packed + b * blockBytes, bits);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dotBytes(av, wv)), _mm256_set1_ps(a.s[b] * scale), acc);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dotBytes(av, ones)), _mm256_set1_ps(a.s[b] * minimum), acc);
+    }
+    return sumLanes(acc);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8x8_t three = vdup_n_u8(3), four = vdup_n_u8(4);
+    const uint8x8_t bit = vcreate_u8(0x8040201008040201ull);
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    float offsets = 0.0f;
+    for (size_t b = 0; b < blocks; ++b) {
+        float scale, minimum;
+        unpackScaleMin(ws[b], scale, minimum);
+        const uint8_t* in = packed + b * blockBytes;
+        const uint8x8_t low = vld1_u8(in);
+        uint8x8_t c[4] = { vand_u8(low, three), vand_u8(vshr_n_u8(low, 2), three),
+                           vand_u8(vshr_n_u8(low, 4), three), vshr_n_u8(low, 6) };
+        if (bits == 3)
+            for (size_t k = 0; k < 4; ++k)
+                c[k] = vorr_u8(c[k], vand_u8(vtst_u8(vdup_n_u8(in[8 + k]), bit), four));
+        const int8x16_t a0 = vld1q_s8(a.q + b * BLOCK), a1 = vld1q_s8(a.q + b * BLOCK + 16);
+        int32x4_t dot = dotBytesNEON(vdupq_n_s32(0), a0, vreinterpretq_s8_u8(vcombine_u8(c[0], c[1])));
+        dot = dotBytesNEON(dot, a1, vreinterpretq_s8_u8(vcombine_u8(c[2], c[3])));
+        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(dot), a.s[b] * scale);
+        offsets += float(int(vaddlvq_s8(a0)) + int(vaddlvq_s8(a1))) * (a.s[b] * minimum);
+    }
+    return vaddvq_f32(acc) + offsets;
+#else
+    uint8_t codes[BLOCK];
+    float sum = 0.0f;
+    for (size_t b = 0; b < blocks; ++b) {
+        float scale, minimum;
+        unpackScaleMin(ws[b], scale, minimum);
+        unpackLowBlock(packed + b * blockBytes, bits, codes);
+        int32_t weighted = 0, plain = 0;
+        for (size_t j = 0; j < BLOCK; ++j) {
+            weighted += int32_t(a.q[b * BLOCK + j]) * int32_t(codes[j]);
+            plain += a.q[b * BLOCK + j];
+        }
+        sum += a.s[b] * (scale * float(weighted) + minimum * float(plain));
+    }
+    return sum;
+#endif
+}
+
+/* any of them, by the tensor's type */
 inline float dotQuantRow(ActivationView a, const QuantTensor& t, size_t row) {
-    const size_t blocks = t.blocksPerRow();
-    const bool   q4     = t.type == Type::Q4;
-    const int8_t* w     = t.quants.get() + row * (q4 ? t.inDim / 2 : t.inDim);
-    const float*  ws    = t.scales.get() + row * blocks;
-    return q4 ? dotQ4Q8(a, w, ws, t.inDim) : dotQ8Q8(a, w, ws, t.inDim);
+    const int8_t* w  = t.quants.get() + row * t.rowBytes();
+    const float*  ws = t.scales.get() + row * t.blocksPerRow();
+    switch (t.type) {
+        case Type::Q4: return dotQ4Q8(a, w, ws, t.inDim);
+        case Type::Q3: return dotLowQ8(a, w, ws, t.inDim, 3);
+        case Type::Q2: return dotLowQ8(a, w, ws, t.inDim, 2);
+        default:       return dotQ8Q8(a, w, ws, t.inDim);
+    }
 }
 
 } // !namespace quant

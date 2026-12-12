@@ -142,7 +142,7 @@ in the order worth reaching for them.
 
 ### 1. Narrow the weights
 
-`--q8` and `--q4` quantise the weight matrices as they load. The checkpoint on
+`--q8`, `--q4`, `--q3` and `--q2` quantise the weight matrices as they load. The checkpoint on
 disk is untouched; nothing is written back.
 
 | | bytes/weight | vs bf16 |
@@ -150,6 +150,8 @@ disk is untouched; nothing is written back.
 | bfloat16 (default) | 2.0 | — |
 | `--q8` | 1.125 | 1.8x smaller |
 | `--q4` | 0.625 | 3.2x smaller |
+| `--q3` | 0.5 | 4x smaller |
+| `--q2` | 0.375 | 5.3x smaller |
 
 What it costs, measured on Qwen3-0.6B against its own bfloat16 output —
 a *small* model, and therefore the harsh case, since there is less redundancy
@@ -164,6 +166,14 @@ to absorb the noise:
 which is quantisation noise occasionally helping. `--q4` is a real trade and
 you can see it; use it when it is the difference between running and not.
 
+`--q3` and `--q2` are asymmetric: each block of 32 stores an f16 scale and an
+f16 offset (in the same 4 bytes Q8/Q4 spend on one f32 scale), so every code
+lands inside the block's real range, and the range itself is fitted by least
+squares with outliers allowed to clip. On normally distributed weights their
+reconstruction error is about 1.4x and 2.8x Q4's. They have not been measured
+end to end on a trained model yet; treat `--q3` as a step beyond `--q4` and
+`--q2` as a last resort for a model that will not otherwise fit.
+
 The raw top-1 number is misleading on purpose: most flips happen where the
 model was torn between two near-tied continuations and nothing meaningful
 changed. The confident-only column is the one to read.
@@ -171,7 +181,8 @@ changed. The confident-only column is the one to read.
 ### 2. Put it on the GPU
 
 `--gpu` uploads whatever the weights already are — bfloat16, int8 or int4 —
-and runs the matmuls on the card. It combines with `--q8` / `--q4`.
+and runs the matmuls on the card. It combines with `--q8` / `--q4` / `--q3` /
+`--q2`; every format has HIP and Metal kernels.
 
 Measured on Qwen3-14B at `--q4`, this machine (7900 XT, 9800X3D):
 
@@ -231,7 +242,7 @@ model on the fast path instead of leaving a slow tail.
 
 | | |
 |---|---|
-| `--q8` / `--q4` | quantise the weights as they load |
+| `--q8` / `--q4` / `--q3` / `--q2` | quantise the weights as they load |
 | `--ctx N` | context window. Clamped to the model's own maximum |
 | `--force` | load anyway when the size check says it will not fit |
 

@@ -112,6 +112,16 @@ AI_GPU_ABI void aigpu_matmul_nt_q4(const float* a, const void* b,
                                    const void* scales, float* c,
                                    uint64_t m, uint64_t k, uint64_t n);
 
+/* Q3/Q2: each scales entry is an f16 scale (low half) and f16 minimum
+   (high half); see ai::quant::quantizeLowBlock for the code layout */
+AI_GPU_ABI void aigpu_matmul_nt_q3(const float* a, const void* b,
+                                   const void* scales, float* c,
+                                   uint64_t m, uint64_t k, uint64_t n);
+
+AI_GPU_ABI void aigpu_matmul_nt_q2(const float* a, const void* b,
+                                   const void* scales, float* c,
+                                   uint64_t m, uint64_t k, uint64_t n);
+
 AI_GPU_ABI void aigpu_synchronize(void);
 
 AI_GPU_ABI void aigpu_counters(AiGpuCounters* out);
@@ -122,7 +132,7 @@ AI_GPU_ABI void aigpu_reset_counters(void);
 typedef struct AiGpuDenseWeight {
     const void* codes;
     const void* scales;
-    uint32_t type, inDim, outDim; /* F32=0, BF16=1, Q8=2, Q4=3 */
+    uint32_t type, inDim, outDim; /* F32=0, BF16=1, Q8=2, Q4=3, Q3=4, Q2=5 */
     const float* bias; /* optional, copied at creation */
 } AiGpuDenseWeight;
 typedef struct AiGpuDenseLayer {

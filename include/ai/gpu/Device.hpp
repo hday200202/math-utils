@@ -187,6 +187,25 @@ inline void matmulNTQ4(const float* A, const Buffer& B, const Buffer& scales, fl
                        uint64_t(M), uint64_t(K), uint64_t(N));
 }
 
+/*
+    Q3 / Q2: asymmetric codes, an f16 scale and f16 minimum packed in each
+    block's 32-bit scale slot. Requires K divisible by 32 - see
+    ai::quant::quantizeLowBlock for the layout.
+*/
+inline void matmulNTQ3(const float* A, const Buffer& B, const Buffer& scales, float* C,
+                       size_t M, size_t K, size_t N) {
+    if (!B.valid() || !scales.valid()) return;
+    aigpu_matmul_nt_q3(A, B.ptr(), scales.ptr(), C,
+                       uint64_t(M), uint64_t(K), uint64_t(N));
+}
+
+inline void matmulNTQ2(const float* A, const Buffer& B, const Buffer& scales, float* C,
+                       size_t M, size_t K, size_t N) {
+    if (!B.valid() || !scales.valid()) return;
+    aigpu_matmul_nt_q2(A, B.ptr(), scales.ptr(), C,
+                       uint64_t(M), uint64_t(K), uint64_t(N));
+}
+
 inline void synchronize() { aigpu_synchronize(); }
 
 
