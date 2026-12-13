@@ -1383,6 +1383,23 @@ static void testQwen3Next(const std::string& dir, const std::string& oracleDir) 
 */
 static void testLowBitModel(const std::string& dir) {
     section("q3 / q2 model");
+
+    check("q3 / q2 go on the MLP only; attention, shared experts and the head stay q4", [] {
+        using ai::quant::Type;
+        const auto at = [](const char* name) { return ai::ModelWeights::typeFor(name, Type::Q2); };
+        return at("model.language_model.layers.0.mlp.experts.3.gate_proj.weight") == Type::Q2
+            && at("model.layers.5.mlp.down_proj.weight") == Type::Q2
+            && at("model.layers.1.block_sparse_moe.experts.0.w1.weight") == Type::Q2
+            && at("model.layers.0.mlp.shared_expert.up_proj.weight") == Type::Q4
+            && at("model.layers.3.mlp.shared_experts.down_proj.weight") == Type::Q4
+            && at("model.layers.0.self_attn.q_proj.weight") == Type::Q4
+            && at("model.layers.0.linear_attn.in_proj_qkvz.weight") == Type::Q4
+            && at("model.embed_tokens.weight") == Type::Q4
+            && at("lm_head.weight") == Type::Q4
+            && ai::ModelWeights::typeFor("lm_head.weight", Type::Q8) == Type::Q8
+            && ai::ModelWeights::typeFor("model.layers.0.mlp.up_proj.weight", Type::Q4) == Type::Q4;
+    }());
+
     if (!fs::exists(dir + "/config.json")) {
         std::cout << "    skipped: no model at " << dir << std::endl;
         return;
@@ -1406,23 +1423,26 @@ static void testLowBitModel(const std::string& dir) {
         ai::LocalModel m;
         if (!m.load(dir)) { check(name + ": the model loads", false); continue; }
 
-        size_t converted = 0;
-        const auto convert = [&](ai::Weight& w) {
+        /* the loader's split: the MLP at the requested width, the rest Q4 */
+        size_t converted = 0, low = 0;
+        const auto convert = [&](ai::Weight& w, ai::quant::Type type) {
             if (w.isQuant() || w.inDim % ai::quant::BLOCK) return;
             if (w.isBF16() && w.bf16.isContiguous())
-                w.q = ai::quant::quantize(w.bf16.ptr, w.outDim, w.inDim, t);
+                w.q = ai::quant::quantize(w.bf16.ptr, w.outDim, w.inDim, type);
             else if (!w.isBF16() && w.f32.storage && w.f32.isContiguous())
-                w.q = ai::quant::quantize(w.f32.ptr, w.outDim, w.inDim, t);
-            if (w.isQuant()) ++converted;
+                w.q = ai::quant::quantize(w.f32.ptr, w.outDim, w.inDim, type);
+            if (w.isQuant()) { ++converted; low += type == t; }
         };
-        convert(m.lmHead);
+        convert(m.lmHead, ai::quant::Type::Q4);
         for (ai::LocalLayer& L : m.layers) {
-            for (ai::Weight* w : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down,
-                                  &L.linQKV, &L.linZ, &L.linOut,
-                                  &L.shared.gate, &L.shared.up, &L.shared.down}) convert(*w);
-            for (ai::Expert& e : L.experts) { convert(e.gate); convert(e.up); convert(e.down); }
+            for (ai::Weight* w : {&L.q, &L.k, &L.v, &L.o, &L.linQKV, &L.linZ, &L.linOut,
+                                  &L.shared.gate, &L.shared.up, &L.shared.down})
+                convert(*w, ai::quant::Type::Q4);
+            for (ai::Weight* w : {&L.gate, &L.up, &L.down}) convert(*w, t);
+            for (ai::Expert& e : L.experts) { convert(e.gate, t); convert(e.up, t); convert(e.down, t); }
         }
-        check(name + ": the projections are quantised (" + std::to_string(converted) + ")", converted > 10);
+        check(name + ": the projections are quantised (" + std::to_string(low) + " of "
+              + std::to_string(converted) + " at " + name + ")", low > 10 && converted > low);
 
         /* the prompt as one batch (float activations, tiled) and then token
            by token (int8 activations, row dots) must agree with each other */

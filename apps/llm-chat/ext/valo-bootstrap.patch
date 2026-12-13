@@ -1,0 +1,24 @@
+--- a/build.sh
++++ b/build.sh
+@@ -215,14 +215,13 @@
+             VK_7Z="$c"; return
+         fi
+     done
+-    echo "==> no working 7z found, installing mingw-w64-ucrt-x86_64-7zip"
+-    # no -Sy: refreshing the db without a full -Syu is the partial-upgrade trap
+-    pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-7zip >/dev/null 2>&1 || true
+-    VK_7Z="${MSYSTEM_PREFIX:-/ucrt64}/bin/7z.exe"
+-    if ! "$VK_7Z" i >/dev/null 2>&1; then
+-        echo "error: need 7z to unpack the Vulkan SDK; run 'pacman -Syu' then retry" >&2
+-        exit 1
+-    fi
++    for c in "/c/Program Files/7-Zip/7z.exe" "$(cygpath -u "${LOCALAPPDATA:-/nonexistent}")/Programs/7-Zip/7z.exe"; do
++        if [[ -x "$c" ]] && "$c" i >/dev/null 2>&1; then
++            VK_7Z="$c"; return
++        fi
++    done
++    echo "error: install 7-Zip (winget install -e --id 7zip.7zip), then retry" >&2
++    exit 1
+ }
+ 
+ # Removes a download scratch directory. Windows can briefly hold freshly

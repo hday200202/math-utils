@@ -166,13 +166,23 @@ to absorb the noise:
 which is quantisation noise occasionally helping. `--q4` is a real trade and
 you can see it; use it when it is the difference between running and not.
 
-`--q3` and `--q2` are asymmetric: each block of 32 stores an f16 scale and an
+`--q3` and `--q2` apply only to the MLP — the routed experts and any dense
+feed-forward. Attention, shared experts, the embedding and the output head stay
+at Q4. Uniform Q2 on a 35B MoE produced a sentence and then repeated one
+syllable: those matrices are read for every token, while each routed expert's
+error is diluted among the few that run. The experts are nearly all of a MoE's
+weights, so the split costs little — Qwen4-35B-A3B is 14.0 GB at `--q2` against
+12.4 GB uniform (22.0 GB at `--q4`). The bytes/weight above are for the MLP
+matrices; on a dense model the saving is smaller.
+
+The low-bit blocks are asymmetric: each block of 32 stores an f16 scale and an
 f16 offset (in the same 4 bytes Q8/Q4 spend on one f32 scale), so every code
 lands inside the block's real range, and the range itself is fitted by least
 squares with outliers allowed to clip. On normally distributed weights their
-reconstruction error is about 1.4x and 2.8x Q4's. They have not been measured
-end to end on a trained model yet; treat `--q3` as a step beyond `--q4` and
-`--q2` as a last resort for a model that will not otherwise fit.
+reconstruction error is about 1.4x and 2.8x Q4's. Quantising runs at roughly
+1.5-2 G weights/s on 24 threads, against about 6 for Q4. They have not been
+measured end to end on a trained model yet; treat `--q3` as a step beyond
+`--q4` and `--q2` as a last resort for a model that will not otherwise fit.
 
 The raw top-1 number is misleading on purpose: most flips happen where the
 model was torn between two near-tied continuations and nothing meaningful

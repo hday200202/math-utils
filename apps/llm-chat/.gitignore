@@ -1,0 +1,8 @@
+# UILO and its dependencies are fetched into ext/UILO by build.sh; the rest of
+# ext/ (the two build patches) is kept in git
+/ext/UILO/
+
+# build output
+/build/
+/bin/*
+!/bin/.gitkeep

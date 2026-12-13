@@ -1108,6 +1108,29 @@ struct ModelWeights {
             && info.shape[1] % quant::BLOCK == 0;
     }
 
+    /*
+        typeFor(name, requested):
+        - the format one matrix is actually stored in. Q8 and Q4 apply to
+          every matrix. Q3 and Q2 apply only to the MLP - the routed experts
+          and the dense feed-forward - and everything else is held at Q4.
+        - two bits on every matrix wrecks a model: a 35B MoE at uniform Q2
+          produced a sentence and then repeated one syllable. The damage is
+          not spread evenly. Attention, the shared expert and the output head
+          are read for every token, and the head picks every token; a routed
+          expert is one of hundreds, a few of which run per token, and its
+          error is averaged with theirs. The experts are also nearly all of
+          the weights, so keeping the rest at Q4 barely changes the size -
+          the same split llama.cpp's Q2_K and Q3_K make
+    */
+    static quant::Type typeFor(const std::string& name, quant::Type requested) {
+        if (!quant::isLowBit(requested)) return requested;
+        const bool mlp = name.find(".mlp.") != std::string::npos
+                      || name.find(".block_sparse_moe.") != std::string::npos
+                      || name.find(".feed_forward.") != std::string::npos;
+        const bool shared = name.find("shared_expert") != std::string::npos;
+        return mlp && !shared ? requested : quant::Type::Q4;
+    }
+
     bool load(const fs::path& directory, bool widenToFloat = true,
               const LoadProgress& onProgress = {},
               quant::Type quantise = quant::Type::None) {
@@ -1287,11 +1310,12 @@ struct ModelWeights {
                                 std::shared_ptr<uint8_t[]>(std::shared_ptr<uint8_t[]>(), const_cast<uint8_t*>(bytes)),
                                 e.second.shape[0], e.second.shape[1], scaled ? found->second.storage : nullptr,
                                 scaled ? found->second.shape[0] : 0, scaled ? found->second.shape[1] : 0);
-                            quantized.emplace_back(e.first, quant::quantizeFp8(view, quantType));
+                            quantized.emplace_back(e.first, quant::quantizeFp8(view, typeFor(e.first, quantType)));
                         } else {
                             quantized.emplace_back(e.first,
                                 quant::quantize(reinterpret_cast<const uint16_t*>(bytes),
-                                                e.second.shape[0], e.second.shape[1], quantType));
+                                                e.second.shape[0], e.second.shape[1],
+                                                typeFor(e.first, quantType)));
                         }
                     } else {
                         // everything else stays float: small, worth the bits
@@ -1401,7 +1425,7 @@ struct ModelWeights {
         if (quantType != quant::Type::None && worthQuantizing(name, info)) {
             slot.quantAt = quantized.size();
             quantized.emplace_back(name, quant::quantize(narrowed, info.shape[0],
-                                                         info.shape[1], quantType));
+                                                         info.shape[1], typeFor(name, quantType)));
             return true;
         }
 
@@ -1718,7 +1742,7 @@ struct ModelWeights {
 
                 if (worthQuantizing(e.first, e.second)) {
                     quant::QuantTensor shape;
-                    shape.type   = type;
+                    shape.type   = typeFor(e.first, type);
                     shape.outDim = e.second.shape[0];
                     shape.inDim  = e.second.shape[1];
                     out.resident += shape.byteCount();
