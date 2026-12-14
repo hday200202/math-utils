@@ -834,7 +834,94 @@ static void testFixtureOracle(const std::string& directory) {
     }
 }
 
+/*
+    Streaming to the device while loading, against uploading afterwards.
+
+    Both end with the same codes in the same buffers running the same
+    kernels, so the logits should agree to rounding. What streaming adds is
+    that the host never held the streamed matrices - checked directly on
+    ModelWeights - and that a budget too small for the whole model splits
+    it by layer and still computes the same thing.
+
+    "The same" has to be qualified for a split quantised model. The CPU's
+    Q8/Q4 kernels round the activations to int8 and the GPU's do not, so a
+    CPU-only load already differs from a GPU one by several percent on a
+    random checkpoint. Half on each lands in between; the bar is that it
+    lands no further from the GPU than the CPU alone does.
+*/
+static void testStreamed(const std::string& directory) {
+    for (ai::quant::Type type : {ai::quant::Type::None, ai::quant::Type::Q8, ai::quant::Type::Q4}) {
+        const std::string label = std::string(ai::quant::typeName(type));
+        section("streaming to the GPU while loading, " + label + ": " + directory);
+
+        ai::LocalModel uploaded;
+        if (!uploaded.load(directory, {}, type)) { check("loads", false); note(uploaded.error); return; }
+        const auto after = uploaded.toDevice({ .releaseHost = false });
+        if (!after.ok) { check("uploads after loading", false); return; }
+
+        const std::vector<size_t> ids = {1, 7, 42, 99, 255, 1000, 3, 77};
+        const auto logits = [&](ai::LocalModel& m) {
+            ai::LocalCache cache;
+            cache.resize(m.cfg, 64);
+            std::vector<float> out(m.cfg.vocab);
+            m.forward(ids.data(), ids.size() - 1, 0, cache, out.data());
+            m.forward(&ids.back(), 1, ids.size() - 1, cache, out.data());
+            return out;
+        };
+        const std::vector<float> reference = logits(uploaded);
+
+        ai::LocalModel cpu;
+        cpu.load(directory, {}, type);
+        const double cpuError = compare(reference, logits(cpu)).error;
+
+        const size_t whole = ai::LocalModel::streamEstimate(directory, type);
+        if (whole == 0) { note("no matrix here is large enough to stream as " + label + "; skipped"); continue; }
+
+        for (size_t budget : {size_t(0), whole / 2}) {
+            ai::LocalModel model;
+            model.streamToDevice = ai::OffloadPlan{ .vramBudget = budget };
+            if (!model.load(directory, {}, type)) { check("streamed load", false); note(model.error); return; }
+
+            const std::string how = budget ? "half budget" : "whole";
+            /* half the budget can be less than the first unit - the head, or
+               layer 0 - and then streaming nothing is the right answer */
+            if (budget == 0 || !model.streamed.empty())
+                check(how + ": matrices went across while loading", !model.streamed.empty());
+            else
+                note("half budget: nothing fit whole, so nothing streamed");
+
+            bool noHostCopy = true;
+            for (const auto& [name, s] : model.streamed)
+                noHostCopy = noHostCopy && !model.weights.quantTensor(name).valid()
+                                        && !model.weights.rawBF16(name).storage;
+            check(how + ": the host kept none of them", noHostCopy);
+
+            const auto report = model.toDevice(*model.streamToDevice);
+            check(how + ": toDevice finishes the job", report.ok);
+            if (budget == 0) check("whole: everything ends up on the GPU", !report.partial);
+            else             check("half budget: only part of it does", report.partial);
+
+            const auto r = compare(reference, logits(model));
+            note(how + ": " + std::to_string(model.streamed.size()) + " matrices, "
+                 + mb(model.streamedBytes) + " streamed; logit error "
+                 + std::to_string(r.error));
+            if (budget == 0)
+                check("whole: same logits as uploading afterwards", r.error < 1e-4);
+            else
+                check("half budget: no further from the GPU than the CPU alone ("
+                      + std::to_string(cpuError) + ")", r.error <= std::max(1e-4, cpuError * 1.05));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--stream") {
+        if (!testDevice()) return 1;
+        testStreamed(argv[2]);
+        std::cout << "\n" << (failures ? std::to_string(failures) + " failed" : "all passed") << std::endl;
+        return failures ? 1 : 0;
+    }
+
     if (!testDevice()) {
         std::cout << "\nno device, nothing further to test\n";
         return 1;

@@ -965,6 +965,32 @@ struct ModelWeights {
     */
     std::vector<std::string>                    diskPatterns;
 
+    /*
+        deviceSink: offered each weight matrix the moment the streaming
+        loader has finished it - the quantised codes, or a bfloat16 matrix
+        straight from the file when not quantising - and returns true if it
+        took it, which in practice means it went to the GPU.
+
+        A matrix that is taken is not kept here at all: its slot carries no
+        form, and the caller answers for that name from then on. That is
+        what keeps system memory out of a GPU load. Without it the whole
+        model is assembled in RAM first and copied across afterwards, so a
+        model is limited by RAM even when the card could hold it, and
+        whatever else the machine is doing gets paged out for the duration.
+
+        Setting it makes load() stream even when not quantising. The caller
+        must not set it for a checkpoint with FP8 weights and no quantiser:
+        those stay FP8 codes aliasing the file, which streaming has no form
+        for. Set before load().
+    */
+    struct DeviceOffer {
+        const std::string&        name;
+        const TensorInfo&         info;
+        const quant::QuantTensor* quantised;  // when quantising, else null
+        const void*               bf16;       // the file's [out, in] bytes, else null
+    };
+    std::function<bool(const DeviceOffer&)>     deviceSink;
+
     struct DiskTensor {
         size_t     file   = 0;          // into diskFiles
         size_t     offset = 0;          // of the first byte, from the start of the file
@@ -1196,7 +1222,8 @@ struct ModelWeights {
             The plain bfloat16 path cannot do this: its tensors are VIEWS
             onto the file bytes, so those bytes have to stay.
         */
-        const bool stream = (quantType != quant::Type::None) || synthesise || perturb;
+        const bool stream = (quantType != quant::Type::None) || synthesise || perturb
+                         || static_cast<bool>(deviceSink);
 
         /* nothing is read when every value is synthesised, scales included */
         if (!synthesise && !loadBlockScales(directory, files)) return false;
@@ -1301,8 +1328,8 @@ struct ModelWeights {
                         onProgress(done - shardBytes + shardDone,
                                    grandTotal ? grandTotal : shardBytes, files[i]);
 
-                    if (worthQuantizing(e.first, e.second)) {
-                        slot.quantAt = quantized.size();
+                    if (quantType != quant::Type::None && worthQuantizing(e.first, e.second)) {
+                        quant::QuantTensor q;
                         if (e.second.dtype == "F8_E4M3") {
                             const auto found = blockScales.find(e.first);
                             const bool scaled = found != blockScales.end() && found->second.shape.size() == 2;
@@ -1310,12 +1337,33 @@ struct ModelWeights {
                                 std::shared_ptr<uint8_t[]>(std::shared_ptr<uint8_t[]>(), const_cast<uint8_t*>(bytes)),
                                 e.second.shape[0], e.second.shape[1], scaled ? found->second.storage : nullptr,
                                 scaled ? found->second.shape[0] : 0, scaled ? found->second.shape[1] : 0);
-                            quantized.emplace_back(e.first, quant::quantizeFp8(view, typeFor(e.first, quantType)));
+                            q = quant::quantizeFp8(view, typeFor(e.first, quantType));
                         } else {
-                            quantized.emplace_back(e.first,
-                                quant::quantize(reinterpret_cast<const uint16_t*>(bytes),
+                            q = quant::quantize(reinterpret_cast<const uint16_t*>(bytes),
                                                 e.second.shape[0], e.second.shape[1],
-                                                typeFor(e.first, quantType)));
+                                                typeFor(e.first, quantType));
+                        }
+
+                        /* taken: q goes out of scope here, and with it the
+                           only host copy of the codes */
+                        if (!(deviceSink && deviceSink({e.first, e.second, &q, nullptr}))) {
+                            slot.quantAt = quantized.size();
+                            quantized.emplace_back(e.first, std::move(q));
+                        }
+                    } else if (quantType == quant::Type::None && e.second.dtype == "BF16"
+                               && e.second.shape.size() == 2) {
+                        /*
+                            Only reached when streaming for the device sink
+                            without quantising. A matrix it declines needs a
+                            copy of its own: the reader's buffer is reused
+                            for the next tensor, so it cannot alias the file
+                            bytes the way the non-streaming path does
+                        */
+                        if (!(deviceSink && deviceSink({e.first, e.second, nullptr, bytes}))) {
+                            Tensor<uint16_t> owned(e.second.shape);
+                            std::memcpy(owned.ptr, bytes, e.second.byteCount());
+                            slot.rawAt = raw.size();
+                            raw.emplace_back(e.first, std::move(owned));
                         }
                     } else {
                         // everything else stays float: small, worth the bits

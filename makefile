@@ -84,8 +84,14 @@ ifeq ($(SELECTED_BACKEND),metal)
 endif
 
 ifeq ($(PLATFORM),windows)
-    # the HIP SDK puts itself on PATH; HIP_PATH is the variable it sets
-    HIPCC ?= $(firstword $(shell command -v hipcc hipcc.bat 2>/dev/null))
+    # the HIP SDK puts itself on PATH; HIP_PATH is the variable it sets.
+    # A terminal opened before the install (or any terminal inside an editor
+    # that was) sees neither, so fall back to the SDK's own folders: the
+    # system install, and the per-user unpacked one in LOCALAPPDATA.
+    HIPCC ?= $(firstword $(shell command -v hipcc hipcc.bat 2>/dev/null) \
+                         $(shell ls -d "$$(cygpath "$$HIP_PATH" 2>/dev/null)"/bin/hipcc \
+                                       "$$(cygpath "$$LOCALAPPDATA")"/AMD/ROCm/PFiles64/AMD/ROCm/*/bin/hipcc \
+                                       /c/Program\ Files/AMD/ROCm/*/bin/hipcc 2>/dev/null | tail -1))
 else
     HIPCC ?= /opt/rocm/bin/hipcc
 endif
@@ -110,7 +116,8 @@ endif
 # host with no query tool behaves exactly as it did before.
 ifeq ($(HAVE_HIP),1)
     DETECTED_ARCH := $(shell rocminfo 2>/dev/null | grep -om1 'gfx[0-9a-f]*' || \
-                             hipInfo  2>/dev/null | grep -om1 'gfx[0-9a-f]*')
+                             hipInfo  2>/dev/null | grep -om1 'gfx[0-9a-f]*' || \
+                             "$(dir $(HIPCC))hipInfo" 2>/dev/null | grep -om1 'gfx[0-9a-f]*')
 endif
 GPU_ARCH ?= $(if $(DETECTED_ARCH),$(DETECTED_ARCH),gfx1100)
 
@@ -326,10 +333,17 @@ bin/obj/gpu-kernels.o: src/gpu/Kernels.hip include/ai/gpu/DeviceABI.h
 # Windows: a DLL rather than an object, for the ABI reason at the top of
 # this file. One per configuration, because it has to sit beside the
 # executable that loads it.
+#
+# -fno-cuda-host-device-constexpr: MSVC 14.51 (VS 2026) declares constexpr
+# isless/isgreater/... overloads under clang, and HIP would otherwise make
+# every constexpr function __host__ __device__ - colliding with the device
+# versions in clang's HIP math headers. The kernels use no std math.
+# dllexport is fine on the host side; the device pass just warns about it.
 bin/%/gpu-kernels.dll: src/gpu/Kernels.hip include/ai/gpu/DeviceABI.h
 	mkdir -p $(dir $@)
 	echo "compiling HIP kernels for $(GPU_ARCH) into $@..."
 	$(HIPCC) --offload-arch=$(GPU_ARCH) -std=c++17 -O3 -shared \
+	         -Xclang -fno-cuda-host-device-constexpr -Wno-ignored-attributes \
 	         -DAI_GPU_BUILDING_DLL src/gpu/Kernels.hip -o $@
 
 # GPU correctness and bandwidth checks, on whichever backend was selected.

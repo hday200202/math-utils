@@ -397,8 +397,21 @@ int main(int argc, char** argv) {
     const size_t resident  = sized.resident;
     /* both random modes work in floats before narrowing back down, so the
        one tensor in flight is twice the width a plain read would need */
-    const size_t peak      = random ? sized.syntheticPeak() : sized.peak();
+    const size_t cpuPeak   = random ? sized.syntheticPeak() : sized.peak();
     const size_t available = platform::availableMemory();
+
+    /*
+        With --gpu the matrices that will live on the card go there as they
+        are read and never sit in system memory, so the load needs RAM only
+        for what stays on the CPU. Asked of the headers now with the same
+        budget the load will use, so the check below is about that number.
+    */
+    ai::OffloadPlan offload;
+    if (vramCapGB > 0.0)
+        offload.vramBudget = static_cast<size_t>(vramCapGB * 1024.0 * 1024.0 * 1024.0);
+    const size_t streamedEstimate = (useGpu && !random)
+        ? ai::LocalModel::streamEstimate(modelDir, quantType, offload) : 0;
+    const size_t peak = cpuPeak > streamedEstimate ? cpuPeak - streamedEstimate : 0;
 
     if (!sized.ok && !sized.error.empty())
         std::cout << "could not size the model up front: " << sized.error << std::endl;
@@ -493,7 +506,9 @@ int main(int argc, char** argv) {
     }
 
     ai::LocalModel model;
-    std::cout << "loading " << modelDir << std::endl;
+    if (useGpu) model.streamToDevice = offload;
+    std::cout << "loading " << modelDir
+              << (streamedEstimate ? " (weights go straight to the GPU)" : "") << std::endl;
 
     const clock::time_point loadBegin = clock::now();
     const bool ok = model.load(modelDir, drawBar, quantType,
@@ -517,15 +532,13 @@ int main(int argc, char** argv) {
     */
     std::string deviceLine = "CPU";
     if (useGpu) {
-        ai::OffloadPlan plan;
-        if (vramCapGB > 0.0)
-            plan.vramBudget = static_cast<size_t>(vramCapGB * 1024.0 * 1024.0 * 1024.0);
-
+        /* only what did not already go across while loading */
         const size_t footprint = model.deviceFootprint();
-        std::cout << "uploading " << formatBytes(footprint) << " to the GPU" << std::endl;
+        if (footprint)
+            std::cout << "uploading " << formatBytes(footprint) << " to the GPU" << std::endl;
 
         const clock::time_point uploadBegin = clock::now();
-        const ai::LocalModel::DeviceReport report = model.toDevice(plan, drawBar);
+        const ai::LocalModel::DeviceReport report = model.toDevice(offload, drawBar);
         clearBar();
 
         if (!report.ok) {

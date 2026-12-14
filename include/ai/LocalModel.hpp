@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "BPE.hpp"
@@ -1181,9 +1183,19 @@ struct Weight {
 
     size_t outDim = 0, inDim = 0;
 
-    bool valid() const {
+    /* the weight has bytes in system memory, in some form */
+    bool hasHost() const {
         return f32.storage != nullptr || bf16.storage != nullptr || q.valid() || f8.valid();
     }
+
+    /*
+        the weight exists: on the host, on the device, or both. A matrix
+        that went straight to the GPU while loading - or whose host copy
+        toDevice released - has no host form and is still there; testing
+        hasHost() instead made the forward pass skip the shared expert and
+        Qwen4's indexer outright on a fully offloaded model
+    */
+    bool valid() const { return hasHost() || onDevice(); }
     bool isBF16() const { return bf16.storage != nullptr; }
     bool isQuant() const { return q.valid(); }
     bool isFP8() const { return f8.valid(); }
@@ -1960,10 +1972,23 @@ struct LocalModel {
         else if (randomSeed)
             weights.synthesise = randomInitialiser(*randomSeed);
 
-        if (!weights.load(directory, false, onProgress, quantise)) {
+        /* synthesised and perturbed weights take their own path through the
+           loader, which never offers anything to the sink */
+        streamed.clear();
+        streamedBytes = 0;
+        weights.deviceSink = nullptr;
+        if (streamToDevice && !randomSeed && gpu::available())
+            prepareStream(directory, *streamToDevice);
+
+        const bool loaded = weights.load(directory, false, onProgress, quantise);
+        weights.deviceSink = nullptr;
+        if (!loaded) {
             error = weights.error;
             return false;
         }
+
+        /* what streamed has no host copy to fall back to */
+        if (!streamed.empty()) hostReleased = true;
         const auto arrangeBegin = std::chrono::steady_clock::now();
         /*
             A multimodal checkpoint nests the text tower under
@@ -2083,6 +2108,269 @@ struct LocalModel {
     }
 
 
+    /* ===================================================================== //
+        Streaming to the device
+
+        With streamToDevice set, load() sends each chosen matrix to the GPU
+        the moment it has been read (and quantised), and drops the host
+        copy there and then. System memory never holds more than the tensor
+        in flight plus what stays on the CPU anyway - norms, the embedding
+        table, anything over the VRAM budget.
+
+        The alternative, and what toDevice() alone does, is to build the
+        whole model in RAM and copy it across afterwards: a 16 GB model on
+        a machine with 32 GB of RAM pages everything else out to load
+        weights that will not live in RAM at all.
+
+        toDevice() still runs afterwards and finishes the job - the fused
+        qkv/gate_up slices, float routers, whatever was not streamed - with
+        the budget that is left.
+    // ===================================================================== */
+
+    struct StreamedWeight {
+        gpu::BufferRef dev, scales;
+        DevDType       type = DevDType::None;
+        size_t         outDim = 0, inDim = 0;
+
+        Weight weight() const {
+            Weight w;
+            w.dev = dev; w.devScales = scales; w.devType = type;
+            w.outDim = outDim; w.inDim = inDim;
+            return w;
+        }
+    };
+
+    std::unordered_map<std::string, StreamedWeight> streamed;
+    size_t streamedBytes = 0;
+
+    /* set before load() to stream; the plan's budget and reserve apply */
+    std::optional<OffloadPlan> streamToDevice;
+
+    struct StreamChoice {
+        std::unordered_set<std::string> names;
+        size_t bytes = 0;
+    };
+
+    /*
+        templateMatch(name, tmpl, layer):
+        - name against a NameMap template, {L} and {E} each matching one or
+          more digits; the {L} digits come back as the layer
+    */
+    static bool templateMatch(const std::string& name, const std::string& tmpl, long& layer) {
+        size_t n = 0, t = 0;
+        while (t < tmpl.size()) {
+            if (tmpl.compare(t, 3, "{L}") == 0 || tmpl.compare(t, 3, "{E}") == 0) {
+                const bool isLayer = tmpl[t + 1] == 'L';
+                const size_t begin = n;
+                while (n < name.size() && name[n] >= '0' && name[n] <= '9') ++n;
+                if (n == begin) return false;
+                if (isLayer) layer = std::stol(name.substr(begin, n - begin));
+                t += 3;
+                continue;
+            }
+            if (n >= name.size() || name[n] != tmpl[t]) return false;
+            ++n; ++t;
+        }
+        return n == name.size();
+    }
+
+    /*
+        chooseStreamed(directory, spec, quantise, skip, disk, budget):
+        - from the headers alone, which matrices go to the GPU while
+          loading. Read nothing but the headers, so it doubles as the
+          estimate of how much system memory a GPU load will need.
+
+        Only the matrices the forward pass touches through apply() alone
+        are candidates: every per-layer projection fetch() hands straight
+        to a Weight. Not the embedding table (rows are gathered on the
+        host), not the fused qkv or gate_up (sliced into views on the
+        host), not kv_b_proj (widened to floats). A candidate must also be
+        in a form the kernels take: quantised codes, or bfloat16 when not
+        quantising.
+
+        Whole layers go or do not go, in order, exactly as toDevice() does
+        it - and that matters more than tidiness here: a mixture-of-experts
+        layer takes its fused CPU path only when NO expert is on the
+        device, so a layer must never be split between the two.
+    */
+    static StreamChoice chooseStreamed(const fs::path& directory, const ArchSpec& spec,
+                                       quant::Type quantise,
+                                       const std::vector<std::string>& skip,
+                                       const std::vector<std::string>& disk,
+                                       size_t budget) {
+        StreamChoice out;
+        if (spec.layout != LinearLayout::OutIn) return out;    // GPT-2 transposes at fetch
+
+        const NameMap& m = spec.names;
+        const std::string* perLayer[] = {
+            &m.q, &m.k, &m.v, &m.o, &m.gate, &m.up, &m.down,
+            &m.router, &m.expertGate, &m.expertUp, &m.expertDown,
+            &m.sharedGate, &m.sharedUp, &m.sharedDown, &m.sharedScale,
+            &m.linQKV, &m.linA, &m.linB, &m.linZ, &m.linOut,
+            &m.linQ, &m.linK, &m.linV, &m.linFA, &m.linFB, &m.linGA, &m.linGB,
+            &m.mlaQA, &m.mlaQB, &m.mlaKVA,
+            &m.idxQB, &m.idxK, &m.idxWeights, &m.idxGate,
+            &m.hcAttnFn, &m.hcFfnFn,
+            &m.grAttnDown, &m.grAttnUp, &m.grAttnInject,
+            &m.grFfnDown, &m.grFfnUp, &m.grFfnInject,
+            &m.pleKey, &m.pleValue, &m.qsaQK,
+        };
+
+        std::vector<std::string> prefixes = spec.prefixCandidates;
+        prefixes.push_back("model.");
+
+        /* the layer a candidate belongs to, -1 for the untied lm_head, or
+           nothing when it is not a candidate at all */
+        const auto layerOf = [&](const std::string& name) -> std::optional<long> {
+            if (!m.lmHead.empty() && name == m.lmHead && m.lmHead != m.embed) return -1;
+            for (const std::string* tmpl : perLayer) {
+                if (tmpl->empty() || tmpl->find("{L}") == std::string::npos) continue;
+                for (const std::string& p : prefixes) {
+                    long layer = -1;
+                    if (templateMatch(name, applyPrefix(*tmpl, p), layer)) return layer;
+                }
+            }
+            return std::nullopt;
+        };
+
+        std::map<long, size_t> cost;                            // by layer, -1 first
+        std::vector<std::pair<std::string, long>> candidates;
+
+        for (const std::string& file : ModelWeights::shardFiles(directory)) {
+            Safetensors shard;
+            if (!shard.loadHeader(directory / file)) return {};
+
+            for (const auto& e : shard.entries) {
+                const std::string& name = e.first;
+                const TensorInfo& info  = e.second;
+
+                bool ignored = false;
+                for (const std::string& p : skip) if (name.compare(0, p.size(), p) == 0) ignored = true;
+                for (const std::string& p : disk) if (name.find(p) != std::string::npos) ignored = true;
+                if (ignored) continue;
+
+                /* FP8 left as FP8 aliases the file; streaming has no form for it */
+                if (quantise == quant::Type::None && info.dtype == "F8_E4M3") return {};
+
+                const std::optional<long> layer = layerOf(name);
+                if (!layer) continue;
+
+                size_t bytes = 0;
+                if (quantise != quant::Type::None) {
+                    if (!ModelWeights::worthQuantizing(name, info)) continue;
+                    quant::QuantTensor shape;
+                    shape.type   = ModelWeights::typeFor(name, quantise);
+                    shape.outDim = info.shape[0];
+                    shape.inDim  = info.shape[1];
+                    bytes = shape.byteCount();
+                } else {
+                    if (info.dtype != "BF16" || info.shape.size() != 2) continue;
+                    bytes = info.byteCount();
+                }
+
+                cost[*layer] += bytes;
+                candidates.emplace_back(name, *layer);
+            }
+        }
+
+        std::unordered_set<long> chosen;
+        for (const auto& [layer, bytes] : cost) {
+            if (bytes > budget) {
+                if (layer == -1) continue;      // the head alone; layers may still fit
+                break;                          // stop at the first layer that will not
+            }
+            budget -= bytes;
+            out.bytes += bytes;
+            chosen.insert(layer);
+        }
+
+        for (const auto& [name, layer] : candidates)
+            if (chosen.count(layer)) out.names.insert(name);
+        return out;
+    }
+
+    /* the VRAM a plan allows: its explicit budget, or what is free less the
+       reserve. aigpu_free_memory already stops at an iGPU's carve-out */
+    static size_t deviceBudget(const OffloadPlan& plan) {
+        if (plan.vramBudget) return plan.vramBudget;
+        const size_t free = gpu::freeMemory();
+        return free > plan.reserve ? free - plan.reserve : 0;
+    }
+
+    /*
+        streamEstimate(directory, quantise, plan):
+        - the bytes a GPU load would send across while reading, which are
+          bytes the host then never holds. For the memory check before a
+          load: the peak in system memory is the CPU-side peak less this
+    */
+    static size_t streamEstimate(const fs::path& directory, quant::Type quantise,
+                                 const OffloadPlan& plan = {}) {
+        if (!gpu::available()) return 0;
+
+        const files::json::ParseResult config = files::json::parseFile(directory / "config.json");
+        if (!config.ok) return 0;
+        const files::json::Value& root = config.value;
+        const files::json::Value& text = root["text_config"].isObject() ? root["text_config"] : root;
+        const ArchSpec* spec = specFor(root["model_type"].asString(text["model_type"].asString()));
+        if (!spec) return 0;
+
+        return chooseStreamed(directory, *spec, quantise, skippedPrefixes(*spec, text),
+                              spec->diskPatterns, deviceBudget(plan)).bytes;
+    }
+
+    /*
+        prepareStream(directory, plan):
+        - installs the sink on `weights`. An upload that fails declines the
+          matrix rather than failing the load - the host keeps it and it
+          runs on the CPU - and declines everything after it. The layer it
+          happened in can then be split, which the forward pass tolerates:
+          apply() dispatches per weight, and the fused expert path checks
+          every expert rather than the first
+    */
+    void prepareStream(const fs::path& directory, const OffloadPlan& plan) {
+        StreamChoice choice = chooseStreamed(directory, spec, quantType, weights.skipPrefixes,
+                                             weights.diskPatterns, deviceBudget(plan));
+        if (choice.names.empty()) return;
+
+        auto refused = std::make_shared<bool>(false);
+        weights.deviceSink = [this, names = std::move(choice.names), refused]
+                             (const ModelWeights::DeviceOffer& offer) {
+            if (*refused || !names.count(offer.name)) return false;
+
+            StreamedWeight s;
+            size_t bytes = 0;
+            if (offer.quantised) {
+                const quant::QuantTensor& q = *offer.quantised;
+                const size_t codeBytes  = q.outDim * q.rowBytes();
+                const size_t scaleBytes = q.outDim * q.blocksPerRow() * sizeof(float);
+                s.dev    = gpu::upload(q.quants.get(), codeBytes);
+                s.scales = s.dev ? gpu::upload(q.scales.get(), scaleBytes) : nullptr;
+                switch (q.type) {
+                    case quant::Type::Q4: s.type = DevDType::Q4; break;
+                    case quant::Type::Q3: s.type = DevDType::Q3; break;
+                    case quant::Type::Q2: s.type = DevDType::Q2; break;
+                    default:              s.type = DevDType::Q8; break;
+                }
+                s.outDim = q.outDim; s.inDim = q.inDim;
+                bytes = codeBytes + scaleBytes;
+                if (!s.scales) s.dev = nullptr;
+            } else if (offer.bf16) {
+                bytes    = offer.info.byteCount();
+                s.dev    = gpu::upload(offer.bf16, bytes);
+                s.type   = DevDType::BF16;
+                s.outDim = offer.info.shape[0];
+                s.inDim  = offer.info.shape[1];
+            }
+
+            if (!s.dev) { *refused = true; return false; }
+
+            streamed.emplace(offer.name, std::move(s));
+            streamedBytes += bytes;
+            return true;
+        };
+    }
+
+
     /*
         fetch(name):
         - a matrix in whichever dtype it was stored, with the Conv1D layouts
@@ -2102,6 +2390,9 @@ struct LocalModel {
     Weight fetch(const std::string& name) const {
         Weight w;
         if (name.empty() || !weights.contains(name)) return w;
+
+        /* went to the GPU as it was read; the host never held it */
+        if (const auto it = streamed.find(name); it != streamed.end()) return it->second.weight();
 
         /* FP8 kept as codes: [out, in] like every Linear, scales attached */
         quant::Fp8Tensor f8 = weights.fp8Tensor(name);
@@ -2161,7 +2452,7 @@ struct LocalModel {
        stored as, for the few that are read some way other than a matmul */
     Tensor<float> fetchDense(const std::string& name) const {
         const Weight w = fetch(name);
-        if (!w.valid() || w.outDim == 0) return Tensor<float>();
+        if (!w.hasHost() || w.outDim == 0) return Tensor<float>();
         if (w.f32.storage) return w.f32.contiguous();
 
         Tensor<float> out = Tensor<float>::uninitialized({w.outDim, w.inDim});
@@ -2228,6 +2519,10 @@ struct LocalModel {
     Weight fetchEmbedding(const std::string& name) const {
         Weight w;
         if (name.empty() || !weights.contains(name)) return w;
+
+        /* only ever an untied lm_head: the table itself is never streamed,
+           since every token gathers rows of it on the host */
+        if (const auto it = streamed.find(name); it != streamed.end()) return it->second.weight();
 
         quant::Fp8Tensor f8 = weights.fp8Tensor(name);
         if (f8.valid()) {
@@ -2672,6 +2967,7 @@ struct LocalModel {
         size_t      matrices   = 0;
         size_t      bytes      = 0;
         size_t      hostFreed  = 0;     // RAM handed back after uploading
+        size_t      streamed   = 0;     // of bytes, sent while loading - never in RAM
         size_t      budget     = 0;
         size_t      layersOnDevice = 0;
         size_t      layersTotal    = 0;
@@ -2784,12 +3080,12 @@ struct LocalModel {
             and the desktop compositor wants its own VRAM back the moment
             anything else on the machine redraws.
         */
-        size_t budget = plan.vramBudget;
-        if (budget == 0) {
-            const size_t free = gpu::freeMemory();
-            budget = free > plan.reserve ? free - plan.reserve : 0;
-        }
-        report.budget = budget;
+        /* free memory already reflects what streamed during load; an explicit
+           budget does not, so that comes off it here */
+        size_t budget = plan.vramBudget
+            ? (plan.vramBudget > streamedBytes ? plan.vramBudget - streamedBytes : 0)
+            : deviceBudget(plan);
+        report.budget = budget + streamedBytes;
 
         /* what we expect to actually send, fixed here rather than read off
            `budget` - that shrinks as layers commit, and a progress total
@@ -2896,6 +3192,11 @@ struct LocalModel {
 
         if (failed) { toHost(); return report; }
 
+        /* the totals cover what went across while loading as well */
+        report.bytes    += streamedBytes;
+        report.matrices += streamed.size();
+        report.streamed  = streamedBytes;
+
         report.partial = report.layersOnDevice < report.layersTotal || !report.headOnDevice;
 
         /*
@@ -2954,11 +3255,16 @@ struct LocalModel {
     /*
         drops every device buffer and puts the forward pass back on the CPU.
         Only meaningful when the host copy was kept - see toDevice's
-        releaseHost
+        releaseHost. A matrix that streamed to the device while loading
+        never had one, so it keeps its buffer: dropping it would lose the
+        weight, not move it
     */
     void toHost() {
         ++deviceEpoch;
-        forEachMatrix([](Weight& w) {
+        std::unordered_set<const gpu::Buffer*> keep;
+        for (const auto& [name, s] : streamed) keep.insert(s.dev.get());
+        forEachMatrix([&](Weight& w) {
+            if (w.dev && keep.count(w.dev.get())) return;
             w.dev.reset();
             w.devScales.reset();
             w.devType = DevDType::None;
@@ -4141,7 +4447,14 @@ struct LocalModel {
 
         /* one token on the CPU takes the fused path at the bottom, which
            runs the shared expert along with the routed ones */
-        const bool fused = count == 1 && !L.experts.empty() && !L.experts[0].gate.onDevice();
+        /* reads rows of the host copies, so every expert must have one -
+           the first being on the host does not make the rest so once a
+           load has streamed part of a layer */
+        const auto onHost = [](const Expert& e) {
+            return !e.gate.onDevice() && !e.up.onDevice() && !e.down.onDevice();
+        };
+        bool fused = count == 1 && !L.experts.empty() && onHost(L.shared);
+        for (size_t e = 0; fused && e < L.experts.size(); ++e) fused = onHost(L.experts[e]);
 
         /*
             ---- the shared expert, which every token pays for ----------------

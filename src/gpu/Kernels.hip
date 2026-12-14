@@ -3,8 +3,17 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <dxgi.h>
+#pragma comment(lib, "dxgi.lib")
+#endif
 
 #include "../../include/ai/gpu/DeviceABI.h"
 
@@ -13,7 +22,7 @@
 
     Two things about this card in particular:
 
-    - gfx1100 is RDNA3, and RDNA runs wave32, not the wave64 that almost
+    - gfx1100 / gfx1150 are RDNA3 / 3.5, and RDNA runs wave32, not the wave64 that almost
       every AMD kernel you will read online assumes. A cross-wave reduction
       written for 64 lanes does not crash here, it just silently sums the
       wrong half. warpSize is used rather than a literal so the mistake
@@ -66,10 +75,39 @@ struct Context {
     size_t         allocated = 0;
     AiGpuCounters  stats{};
 
+    /* lanes per wave, read from the device rather than assumed: the
+       wave-per-row kernels size their grid by it */
+    int    warp = 32;
+
+    /*
+        The memory set aside for this GPU alone, or 0 when unknown.
+
+        On an integrated GPU, hipMemGetInfo reports the BIOS carve-out PLUS
+        the "shared GPU memory" Windows lends out of system RAM - 45 GB on
+        a 64 GB 890M laptop with a 32 GB carve-out. Anything allocated past
+        the carve-out comes out of the same RAM the CPU side is using, which
+        is exactly what offloading was meant to avoid. The total and free
+        figures below are clamped to this, so every budget built on them
+        stops at the carve-out.
+    */
+    size_t dedicated = 0;
+
     void*  scratchIn      = nullptr;
     size_t scratchInBytes = 0;
     void*  scratchOut      = nullptr;
     size_t scratchOutBytes = 0;
+
+    /*
+        Pinned host staging for the same two buffers. hipMemcpy from
+        ordinary pageable memory goes through a driver bounce buffer and a
+        handshake per call - milliseconds on Windows, on a 16 KB vector.
+        From page-locked memory the copy engine reads it directly. If the
+        driver refuses to pin, dispatch falls back to the pageable copy.
+    */
+    void*  hostIn       = nullptr;
+    size_t hostInBytes  = 0;
+    void*  hostOut      = nullptr;
+    size_t hostOutBytes = 0;
 
     static Context& instance() {
         static Context ctx;
@@ -94,18 +132,81 @@ struct Context {
         }
 
         name = props.name;
+        warp = props.warpSize > 0 ? props.warpSize : 32;
+        if (props.integrated) dedicated = dedicatedMemory(props);
         ok   = true;
+    }
+
+    /*
+        dedicatedMemory(props):
+        - the DXGI adapter's DedicatedVideoMemory, found by LUID - the one
+          identifier HIP and DXGI share on Windows - or by name when the
+          LUID is blank. 0 anywhere else, which leaves the HIP figures as
+          they are
+    */
+    static size_t dedicatedMemory(const hipDeviceProp_t& props) {
+#ifdef _WIN32
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+            return 0;
+
+        LUID luid{};
+        static_assert(sizeof(luid) == sizeof(props.luid), "LUID layout");
+        std::memcpy(&luid, props.luid, sizeof(luid));
+        const bool haveLuid = luid.LowPart != 0 || luid.HighPart != 0;
+
+        size_t found = 0;
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 desc{};
+            const bool described = SUCCEEDED(adapter->GetDesc1(&desc));
+            adapter->Release();
+            if (!described) continue;
+
+            bool match = haveLuid && desc.AdapterLuid.LowPart == luid.LowPart
+                                  && desc.AdapterLuid.HighPart == luid.HighPart;
+            if (!haveLuid) {
+                char narrow[128] = {};
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+                match = std::strcmp(narrow, props.name) == 0;
+            }
+            if (match) { found = desc.DedicatedVideoMemory; break; }
+        }
+        factory->Release();
+        return found;
+#else
+        (void)props;
+        return 0;
+#endif
     }
 
     ~Context() {
         if (scratchIn)  (void)hipFree(scratchIn);
         if (scratchOut) (void)hipFree(scratchOut);
+        if (hostIn)     (void)hipHostFree(hostIn);
+        if (hostOut)    (void)hipHostFree(hostOut);
     }
 
     float* growIn(size_t bytes)  { return grow(scratchIn,  scratchInBytes,  bytes); }
     float* growOut(size_t bytes) { return grow(scratchOut, scratchOutBytes, bytes); }
 
+    float* growHostIn(size_t bytes)  { return growHost(hostIn,  hostInBytes,  bytes); }
+    float* growHostOut(size_t bytes) { return growHost(hostOut, hostOutBytes, bytes); }
+
 private:
+    static float* growHost(void*& slot, size_t& held, size_t bytes) {
+        if (held >= bytes) return static_cast<float*>(slot);
+
+        if (slot) { (void)hipHostFree(slot); slot = nullptr; held = 0; }
+
+        void* fresh = nullptr;
+        if (hipHostMalloc(&fresh, bytes, hipHostMallocDefault) != hipSuccess) return nullptr;
+
+        slot = fresh;
+        held = bytes;
+        return static_cast<float*>(slot);
+    }
+
     float* grow(void*& slot, size_t& held, size_t bytes) {
         if (held >= bytes) return static_cast<float*>(slot);
 
@@ -162,47 +263,95 @@ __device__ __forceinline__ float blockSum(float v) {
 }
 
 
+/*
+    waveSum(v):
+    - the in-wave half of blockSum, and all a wave-per-row kernel needs.
+      xor rather than down, so every lane ends with the total; no LDS, no
+      barrier
+*/
+__device__ __forceinline__ float waveSum(float v) {
+    for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+        v += __shfl_xor(v, offset);
+    return v;
+}
+
+__device__ __forceinline__ int waveRow() {
+    return static_cast<int>(blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize);
+}
+
+__device__ __forceinline__ int waveLane() {
+    return static_cast<int>(threadIdx.x % warpSize);
+}
+
+/* the two bfloat16 halves of a little-endian 32-bit word, widened */
+__device__ __forceinline__ float bf16Lo(uint32_t word) { return __uint_as_float(word << 16); }
+__device__ __forceinline__ float bf16Hi(uint32_t word) { return __uint_as_float(word & 0xFFFF0000u); }
+
+/* four int8 codes packed in a word, dotted with four activations */
+__device__ __forceinline__ float dotI8(const float4 x, uint32_t word) {
+    return x.x * float(static_cast<int8_t>(word))
+         + x.y * float(static_cast<int8_t>(word >> 8))
+         + x.z * float(static_cast<int8_t>(word >> 16))
+         + x.w * float(static_cast<int8_t>(word >> 24));
+}
+
+
 /* ========================================================================= //
     GEMV
 
-    grid.x is the output column, grid.y the row of A. During generation
-    grid.y is 1 and grid.x is the whole weight matrix's row count, which is
-    what keeps every compute unit fed on a matrix-vector product.
+    One WAVE per output column, BLOCK / warpSize columns per block; grid.y
+    is the row of A. During generation grid.y is 1.
 
-    The loop is a strided walk so that the 256 threads of a block read 256
-    consecutive weights at a time - one coalesced burst per step, which is
-    the only access pattern that reaches the card's bandwidth.
+    The first version gave each output column a whole 256-thread block.
+    At K = 4096 bf16 that is 8 KB per block: every thread issued four loads,
+    then the block paid a shuffle round, an LDS round-trip, a barrier and a
+    serial sum - and the card spent more time retiring and launching blocks
+    than streaming weights. It measured ~35 GB/s on the 890M, half the CPU.
+
+    Here a wave owns a row, each lane loads 16 bytes per step (eight bf16,
+    sixteen int8, four f32), and the reduction is five shuffles with no
+    barrier at all. The loop is unrolled so several 16-byte loads are in
+    flight per lane: a memory-bound kernel is limited by outstanding
+    requests, not by the arithmetic between them.
+
+    The activations are re-read by every wave, but they are K floats - 16 KB
+    at K = 4096 - and stay in L2; the weights are what come from DRAM.
 // ========================================================================= */
 
 /*
-    ...Vec variants read four weights per instruction (a ushort4, 8 bytes)
-    against one float4. Fewer, wider loads matter more here than they do on
-    the CPU: a memory-bound kernel is limited by outstanding requests, not
-    by the arithmetic between them. Requires K % 4 == 0, which also makes
-    every row start correctly aligned for both vector types - checked on the
-    host, with a scalar kernel for anything else.
+    gemvBF16Wave:
+    - one uint4 is eight bf16 weights against two float4 of activations.
+      Requires K % 8 == 0, which also makes every row start 16-byte aligned;
+      checked on the host, with the scalar kernel for anything else
 */
 __global__ __launch_bounds__(BLOCK)
-void gemvBF16Vec(const float* __restrict__ A, const uint16_t* __restrict__ B,
-                 float* __restrict__ C, int K, int N) {
-    const int j = blockIdx.x;
-    const int i = blockIdx.y;
+void gemvBF16Wave(const float* __restrict__ A, const uint16_t* __restrict__ B,
+                  float* __restrict__ C, int K, int N) {
+    const int j = waveRow();
+    if (j >= N) return;                 // whole wave leaves together
 
-    const uint16_t* w = B + static_cast<size_t>(j) * K;
-    const float*    a = A + static_cast<size_t>(i) * K;
+    const int i    = blockIdx.y;
+    const int lane = waveLane();
 
-    const int quads = K >> 2;
-    float acc = 0.0f;
+    const uint4*  w = reinterpret_cast<const uint4*>(B + static_cast<size_t>(j) * K);
+    const float4* a = reinterpret_cast<const float4*>(A + static_cast<size_t>(i) * K);
 
-    for (int q = threadIdx.x; q < quads; q += BLOCK) {
-        const ushort4 p = reinterpret_cast<const ushort4*>(w)[q];
-        const float4  x = reinterpret_cast<const float4*>(a)[q];
-        acc += x.x * widenBF16(p.x) + x.y * widenBF16(p.y)
-             + x.z * widenBF16(p.z) + x.w * widenBF16(p.w);
+    const int eights = K >> 3;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    #pragma unroll 4
+    for (int e = lane; e < eights; e += warpSize) {
+        const uint4  p  = w[e];
+        const float4 x0 = a[2 * e];
+        const float4 x1 = a[2 * e + 1];
+        acc0 += x0.x * bf16Lo(p.x) + x0.y * bf16Hi(p.x)
+              + x0.z * bf16Lo(p.y) + x0.w * bf16Hi(p.y);
+        acc1 += x1.x * bf16Lo(p.z) + x1.y * bf16Hi(p.z)
+              + x1.z * bf16Lo(p.w) + x1.w * bf16Hi(p.w);
     }
 
-    const float total = blockSum(acc);
-    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
+    const float total = waveSum(acc0 + acc1);
+    if (lane == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
 __global__ __launch_bounds__(BLOCK)
@@ -231,55 +380,39 @@ void gemvBF16Scalar(const float* __restrict__ A, const uint16_t* __restrict__ B,
     weights on far fewer steps than a block scale would give them.
 
     The scale therefore cannot come out of the whole reduction the way it
-    could for a row scale. It does not need to: four consecutive codes sit
-    in one block, so a thread handling quad q wants scales[q / 8] - and
-    since consecutive threads take consecutive quads, every lane of a wave
-    reads the SAME scale. It is a broadcast, not a gather.
+    could for a row scale. It does not need to: a lane's sixteen codes are
+    one half of one block, so lane step e wants scales[e / 2] - one load
+    per sixteen weights. K % 32 == 0 is enforced on the host, which also
+    makes every row start 16-byte aligned.
 */
 __global__ __launch_bounds__(BLOCK)
-void gemvQ8Vec(const float* __restrict__ A, const int8_t* __restrict__ B,
-               const float* __restrict__ scales, float* __restrict__ C,
-               int K, int N) {
-    const int j = blockIdx.x;
-    const int i = blockIdx.y;
+void gemvQ8Wave(const float* __restrict__ A, const int8_t* __restrict__ B,
+                const float* __restrict__ scales, float* __restrict__ C,
+                int K, int N) {
+    const int j = waveRow();
+    if (j >= N) return;
+
+    const int i      = blockIdx.y;
+    const int lane   = waveLane();
     const int blocks = K / 32;
 
-    const int8_t* w = B + static_cast<size_t>(j) * K;
+    const uint4*  w = reinterpret_cast<const uint4*>(B + static_cast<size_t>(j) * K);
     const float*  s = scales + static_cast<size_t>(j) * blocks;
-    const float*  a = A + static_cast<size_t>(i) * K;
+    const float4* a = reinterpret_cast<const float4*>(A + static_cast<size_t>(i) * K);
 
-    const int quads = K >> 2;
+    const int sixteens = K >> 4;
     float acc = 0.0f;
 
-    for (int q = threadIdx.x; q < quads; q += BLOCK) {
-        const char4  p = reinterpret_cast<const char4*>(w)[q];
-        const float4 x = reinterpret_cast<const float4*>(a)[q];
-        acc += (x.x * float(p.x) + x.y * float(p.y)
-              + x.z * float(p.z) + x.w * float(p.w)) * s[q >> 3];
+    #pragma unroll 4
+    for (int e = lane; e < sixteens; e += warpSize) {
+        const uint4 p = w[e];
+        const float part = dotI8(a[4 * e],     p.x) + dotI8(a[4 * e + 1], p.y)
+                         + dotI8(a[4 * e + 2], p.z) + dotI8(a[4 * e + 3], p.w);
+        acc += part * s[e >> 1];
     }
 
-    const float total = blockSum(acc);
-    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
-}
-
-__global__ __launch_bounds__(BLOCK)
-void gemvQ8Scalar(const float* __restrict__ A, const int8_t* __restrict__ B,
-                  const float* __restrict__ scales, float* __restrict__ C,
-                  int K, int N) {
-    const int j = blockIdx.x;
-    const int i = blockIdx.y;
-    const int blocks = K / 32;
-
-    const int8_t* w = B + static_cast<size_t>(j) * K;
-    const float*  s = scales + static_cast<size_t>(j) * blocks;
-    const float*  a = A + static_cast<size_t>(i) * K;
-
-    float acc = 0.0f;
-    for (int t = threadIdx.x; t < K; t += BLOCK)
-        acc += a[t] * (float(w[t]) * s[t >> 5]);
-
-    const float total = blockSum(acc);
-    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
+    const float total = waveSum(acc);
+    if (lane == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
 /*
@@ -298,8 +431,11 @@ __global__ __launch_bounds__(BLOCK)
 void gemvQ4(const float* __restrict__ A, const uint8_t* __restrict__ B,
             const float* __restrict__ scales, float* __restrict__ C,
             int K, int N) {
-    const int j = blockIdx.x;
-    const int i = blockIdx.y;
+    const int j = waveRow();
+    if (j >= N) return;
+
+    const int i      = blockIdx.y;
+    const int lane   = waveLane();
     const int blocks = K / 32;
 
     const uint8_t* w = B + static_cast<size_t>(j) * (K / 2);
@@ -308,7 +444,8 @@ void gemvQ4(const float* __restrict__ A, const uint8_t* __restrict__ B,
 
     float acc = 0.0f;
 
-    for (int b = threadIdx.x; b < blocks; b += BLOCK) {
+    #pragma unroll 2
+    for (int b = lane; b < blocks; b += warpSize) {
         const uint4  packed = reinterpret_cast<const uint4*>(w)[b];
         const float* x      = a + b * 32;
 
@@ -329,8 +466,8 @@ void gemvQ4(const float* __restrict__ A, const uint8_t* __restrict__ B,
         acc += partial * s[b];
     }
 
-    const float total = blockSum(acc);
-    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
+    const float total = waveSum(acc);
+    if (lane == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
 /*
@@ -352,8 +489,11 @@ __global__ __launch_bounds__(BLOCK)
 void gemvLow(const float* __restrict__ A, const uint8_t* __restrict__ B,
              const uint32_t* __restrict__ slots, float* __restrict__ C,
              int K, int N) {
-    const int j = blockIdx.x;
-    const int i = blockIdx.y;
+    const int j = waveRow();
+    if (j >= N) return;
+
+    const int i      = blockIdx.y;
+    const int lane   = waveLane();
     const int blocks = K / 32;
     constexpr int BYTES = 4 * BITS;
 
@@ -363,7 +503,7 @@ void gemvLow(const float* __restrict__ A, const uint8_t* __restrict__ B,
 
     float acc = 0.0f;
 
-    for (int b = threadIdx.x; b < blocks; b += BLOCK) {
+    for (int b = lane; b < blocks; b += warpSize) {
         const uint8_t* in = w + static_cast<size_t>(b) * BYTES;
         const float*   x  = a + b * 32;
         unsigned high = 0;
@@ -389,30 +529,34 @@ void gemvLow(const float* __restrict__ A, const uint8_t* __restrict__ B,
         acc += scale * weighted + minimum * plain;
     }
 
-    const float total = blockSum(acc);
-    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
+    const float total = waveSum(acc);
+    if (lane == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
 __global__ __launch_bounds__(BLOCK)
-void gemvF32Vec(const float* __restrict__ A, const float* __restrict__ B,
-                float* __restrict__ C, int K, int N) {
-    const int j = blockIdx.x;
-    const int i = blockIdx.y;
+void gemvF32Wave(const float* __restrict__ A, const float* __restrict__ B,
+                 float* __restrict__ C, int K, int N) {
+    const int j = waveRow();
+    if (j >= N) return;
 
-    const float* w = B + static_cast<size_t>(j) * K;
-    const float* a = A + static_cast<size_t>(i) * K;
+    const int i    = blockIdx.y;
+    const int lane = waveLane();
+
+    const float4* w = reinterpret_cast<const float4*>(B + static_cast<size_t>(j) * K);
+    const float4* a = reinterpret_cast<const float4*>(A + static_cast<size_t>(i) * K);
 
     const int quads = K >> 2;
     float acc = 0.0f;
 
-    for (int q = threadIdx.x; q < quads; q += BLOCK) {
-        const float4 wv = reinterpret_cast<const float4*>(w)[q];
-        const float4 xv = reinterpret_cast<const float4*>(a)[q];
+    #pragma unroll 4
+    for (int q = lane; q < quads; q += warpSize) {
+        const float4 wv = w[q];
+        const float4 xv = a[q];
         acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
     }
 
-    const float total = blockSum(acc);
-    if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
+    const float total = waveSum(acc);
+    if (lane == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
 __global__ __launch_bounds__(BLOCK)
@@ -432,6 +576,16 @@ void gemvF32Scalar(const float* __restrict__ A, const float* __restrict__ B,
     if (threadIdx.x == 0) C[static_cast<size_t>(i) * N + j] = total;
 }
 
+
+/*
+    waveGrid(N, M):
+    - grid for the wave-per-row kernels: BLOCK / warpSize output columns per
+      block, rounded up, the kernels dropping the waves past N
+*/
+inline dim3 waveGrid(size_t N, size_t M) {
+    const size_t rows = static_cast<size_t>(BLOCK / Context::instance().warp);
+    return dim3(static_cast<unsigned>((N + rows - 1) / rows), static_cast<unsigned>(M));
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -459,8 +613,14 @@ void dispatch(const float* A, float* C, size_t M, size_t K, size_t N, Launch lau
     float* dC = ctx.growOut(outBytes);
     if (!dA || !dC) return;
 
+    /* null if the driver would not pin; the copies then go from A and to C */
+    float* hA = ctx.growHostIn(inBytes);
+    float* hC = ctx.growHostOut(outBytes);
+
     Clock::time_point mark = Clock::now();
-    if (hipMemcpy(dA, A, inBytes, hipMemcpyHostToDevice) != hipSuccess) {
+    const float* source = A;
+    if (hA) { std::memcpy(hA, A, inBytes); source = hA; }
+    if (hipMemcpy(dA, source, inBytes, hipMemcpyHostToDevice) != hipSuccess) {
         ctx.error = "hipMemcpy host to device failed";
         return;
     }
@@ -478,10 +638,11 @@ void dispatch(const float* A, float* C, size_t M, size_t K, size_t N, Launch lau
     ++ctx.stats.launches;
 
     mark = Clock::now();
-    if (hipMemcpy(C, dC, outBytes, hipMemcpyDeviceToHost) != hipSuccess) {
+    if (hipMemcpy(hC ? hC : C, dC, outBytes, hipMemcpyDeviceToHost) != hipSuccess) {
         ctx.error = "hipMemcpy device to host failed";
         return;
     }
+    if (hC) std::memcpy(C, hC, outBytes);
     ctx.stats.transferSeconds += since(mark);
     ctx.stats.deviceToHostBytes += outBytes;
 }
@@ -523,15 +684,27 @@ AI_GPU_ABI uint64_t aigpu_allocated_bytes(void) {
     return static_cast<uint64_t>(Context::instance().allocated);
 }
 
+/*
+    Both clamped to the dedicated carve-out on an integrated GPU - see
+    Context::dedicated. What is in use is counted against the carve-out
+    first, which is how the driver places allocations too.
+*/
 AI_GPU_ABI uint64_t aigpu_total_memory(void) {
+    Context& ctx = Context::instance();
     size_t free = 0, total = 0;
-    if (!Context::instance().ok || hipMemGetInfo(&free, &total) != hipSuccess) return 0;
+    if (!ctx.ok || hipMemGetInfo(&free, &total) != hipSuccess) return 0;
+    if (ctx.dedicated && ctx.dedicated < total) total = ctx.dedicated;
     return static_cast<uint64_t>(total);
 }
 
 AI_GPU_ABI uint64_t aigpu_free_memory(void) {
+    Context& ctx = Context::instance();
     size_t free = 0, total = 0;
-    if (!Context::instance().ok || hipMemGetInfo(&free, &total) != hipSuccess) return 0;
+    if (!ctx.ok || hipMemGetInfo(&free, &total) != hipSuccess) return 0;
+    if (ctx.dedicated && ctx.dedicated < total) {
+        const size_t used = total - free;
+        free = ctx.dedicated > used ? ctx.dedicated - used : 0;
+    }
     return static_cast<uint64_t>(free);
 }
 
@@ -592,8 +765,8 @@ AI_GPU_ABI void aigpu_matmul_nt_bf16(const float* a, const void* b, float* c,
     const uint16_t* weights = static_cast<const uint16_t*>(b);
 
     dispatch(a, c, M, K, N, [&](float* dA, float* dC) {
-        if (K % 4 == 0)
-            hipLaunchKernelGGL(gemvBF16Vec, grid, dim3(BLOCK),
+        if (K % 8 == 0)
+            hipLaunchKernelGGL(gemvBF16Wave, waveGrid(N, M), dim3(BLOCK),
                                0, 0, dA, weights, dC, kk, nn);
         else
             hipLaunchKernelGGL(gemvBF16Scalar, grid, dim3(BLOCK),
@@ -615,19 +788,14 @@ AI_GPU_ABI void aigpu_matmul_nt_q8(const float* a, const void* b,
         return;
     }
 
-    const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M));
     const int  kk = static_cast<int>(K);
     const int  nn = static_cast<int>(N);
     const int8_t* codes = static_cast<const int8_t*>(b);
     const float*  rows  = static_cast<const float*>(scales);
 
     dispatch(a, c, M, K, N, [&](float* dA, float* dC) {
-        if (K % 4 == 0)
-            hipLaunchKernelGGL(gemvQ8Vec, grid, dim3(BLOCK),
-                               0, 0, dA, codes, rows, dC, kk, nn);
-        else
-            hipLaunchKernelGGL(gemvQ8Scalar, grid, dim3(BLOCK),
-                               0, 0, dA, codes, rows, dC, kk, nn);
+        hipLaunchKernelGGL(gemvQ8Wave, waveGrid(N, M), dim3(BLOCK),
+                           0, 0, dA, codes, rows, dC, kk, nn);
     });
 }
 
@@ -647,17 +815,18 @@ AI_GPU_ABI void aigpu_matmul_nt_q4(const float* a, const void* b,
         return;
     }
 
-    const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M));
     const int  kk = static_cast<int>(K);
     const int  nn = static_cast<int>(N);
     const uint8_t* codes = static_cast<const uint8_t*>(b);
     const float*   rows  = static_cast<const float*>(scales);
 
     dispatch(a, c, M, K, N, [&](float* dA, float* dC) {
-        hipLaunchKernelGGL(gemvQ4, grid, dim3(BLOCK),
+        hipLaunchKernelGGL(gemvQ4, waveGrid(N, M), dim3(BLOCK),
                            0, 0, dA, codes, rows, dC, kk, nn);
     });
 }
+
+} // !extern "C" - a template cannot have C linkage
 
 template <int BITS>
 static void matmulLow(const float* a, const void* b, const void* scales, float* c,
@@ -673,17 +842,18 @@ static void matmulLow(const float* a, const void* b, const void* scales, float* 
         return;
     }
 
-    const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M));
     const int  kk = static_cast<int>(K);
     const int  nn = static_cast<int>(N);
     const uint8_t*  codes = static_cast<const uint8_t*>(b);
     const uint32_t* rows  = static_cast<const uint32_t*>(scales);
 
     dispatch(a, c, M, K, N, [&](float* dA, float* dC) {
-        hipLaunchKernelGGL(gemvLow<BITS>, grid, dim3(BLOCK),
+        hipLaunchKernelGGL(gemvLow<BITS>, waveGrid(N, M), dim3(BLOCK),
                            0, 0, dA, codes, rows, dC, kk, nn);
     });
 }
+
+extern "C" {
 
 AI_GPU_ABI void aigpu_matmul_nt_q3(const float* a, const void* b,
                                    const void* scales, float* c,
@@ -712,7 +882,7 @@ AI_GPU_ABI void aigpu_matmul_nt(const float* a, const void* b, float* c,
 
     dispatch(a, c, M, K, N, [&](float* dA, float* dC) {
         if (K % 4 == 0)
-            hipLaunchKernelGGL(gemvF32Vec, grid, dim3(BLOCK),
+            hipLaunchKernelGGL(gemvF32Wave, waveGrid(N, M), dim3(BLOCK),
                                0, 0, dA, weights, dC, kk, nn);
         else
             hipLaunchKernelGGL(gemvF32Scalar, grid, dim3(BLOCK),
