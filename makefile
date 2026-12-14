@@ -157,20 +157,22 @@ else
 endif
 
 
-all: release-quat release-tensor release-json release-llm release-llm-test
+all: release-quat release-tensor release-json release-image release-llm release-llm-test
 
-test: release-quat release-tensor release-json release-llm-test
+test: release-quat release-tensor release-json release-image release-llm-test
 	./bin/release/quat-testing
 	./bin/release/tensor-testing
 	./bin/release/json-testing
+	./bin/release/image-testing
 	./bin/release/llm-testing
 
 # Small NumPy fixtures only; no checkpoint downloads or PyTorch required.
-test-unit: release-quat release-tensor release-json release-llm-test
+test-unit: release-quat release-tensor release-json release-image release-llm-test
 	$(PYTHON) tools/make_fixtures.py
 	./bin/release/quat-testing
 	./bin/release/tensor-testing
 	./bin/release/json-testing --unit
+	./bin/release/image-testing
 	./bin/release/llm-testing --unit
 
 debug-demo:
@@ -286,6 +288,16 @@ release-json:
 	mkdir -p bin/release
 	echo "building json release..."
 	$(CXX) $(CPPFLAGS) $(LDFLAGS) -std=$(CXXSTD) -Isrc -Iinclude -O3 -march=native -o bin/release/json-testing src/json-testing.cpp -Werror -Wall $(CXXFLAGS) $(MAC_WARN_FLAGS)
+
+debug-image:
+	mkdir -p bin/debug
+	echo "building image tests debug..."
+	$(CXX) $(CPPFLAGS) $(LDFLAGS) -std=$(CXXSTD) -Isrc -Iinclude -O0 -g -o bin/debug/image-testing src/image-testing.cpp -Werror -Wall $(CXXFLAGS) $(MAC_WARN_FLAGS)
+
+release-image:
+	mkdir -p bin/release
+	echo "building image tests release..."
+	$(CXX) $(CPPFLAGS) $(LDFLAGS) -std=$(CXXSTD) -Isrc -Iinclude -O3 -march=native -o bin/release/image-testing src/image-testing.cpp -Werror -Wall $(CXXFLAGS) $(MAC_WARN_FLAGS)
 
 
 
