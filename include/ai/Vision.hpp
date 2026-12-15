@@ -82,7 +82,10 @@ struct VisionConfig {
         const files::json::Value& v = root["vision_config"];
         if (!v.isObject()) { error = "config.json has no vision_config: not a vision-language model"; return false; }
 
-        const std::string type = v["model_type"].asString("");
+        /* some checkpoints carry the parent's name here - Chandra 2 says
+           "qwen3_5" - which transformers maps to the same tower */
+        std::string type = v["model_type"].asString("");
+        if (type == "qwen3_5" || type == "qwen4_moe" || type == "qwen3_5_moe") type += "_vision";
         if (type != "qwen3_5_vision" && type != "qwen4_moe_vision" && type != "qwen3_5_moe_vision") {
             error = "unsupported vision tower \"" + type + "\"";
             return false;
