@@ -995,6 +995,10 @@ struct ModelWeights {
         size_t     file   = 0;          // into diskFiles
         size_t     offset = 0;          // of the first byte, from the start of the file
         TensorInfo info;
+        /* what an FP8 tensor's codes are multiplied by. The checkpoint
+           stores it as a tensor of its own, which the caller reads and puts
+           here; readRow applies it */
+        float      scale  = 1.0f;
     };
     std::vector<fs::path>                       diskFiles;
     std::unordered_map<std::string, DiskTensor> onDisk;
@@ -1012,14 +1016,25 @@ struct ModelWeights {
 
     /*
         readRow(tensor, row, out):
-        - one row of a 2-D tensor kept on disk, widened to float. A file
-          handle per shard stays open; the lock makes it safe to call from
-          the thread pool, and costs nothing next to the read itself
+        - one row of a 2-D tensor kept on disk, widened to float; a 1-D
+          tensor is one row. A file handle per shard stays open; the lock
+          makes it safe to call from the thread pool, and costs nothing next
+          to the read itself
+        - F32, BF16, or FP8 (E4M3) times the tensor's scale: an FP8
+          checkpoint can store Qwen4's n-gram table that way, at half the
+          size, with one scale for the whole table
     */
+    static size_t diskWidth(const std::string& dtype) {
+        return dtype == "F32" ? 4 : dtype == "BF16" ? 2 : dtype == "F8_E4M3" ? 1 : 0;
+    }
+
     bool readRow(const DiskTensor& t, size_t row, float* out) const {
-        if (t.info.shape.size() != 2 || row >= t.info.shape[0]) return false;
-        const size_t cols  = t.info.shape[1];
-        const size_t width = t.info.dtype == "F32" ? 4 : 2;
+        const size_t dims = t.info.shape.size();
+        if (dims != 1 && dims != 2) return false;
+        const size_t rows  = dims == 2 ? t.info.shape[0] : 1;
+        const size_t cols  = t.info.shape[dims - 1];
+        const size_t width = diskWidth(t.info.dtype);
+        if (row >= rows || !width) return false;
 
         DiskReaders& d = *diskReaders;
         std::lock_guard<std::mutex> lock(d.lock);
@@ -1038,6 +1053,10 @@ struct ModelWeights {
 
         if (width == 4) {
             std::memcpy(out, d.buffer.data(), cols * 4);
+        } else if (width == 1) {
+            const float* table = quant::fp8Table();
+            const uint8_t* v = reinterpret_cast<const uint8_t*>(d.buffer.data());
+            for (size_t i = 0; i < cols; ++i) out[i] = table[v[i]] * t.scale;
         } else {
             const uint16_t* v = reinterpret_cast<const uint16_t*>(d.buffer.data());
             for (size_t i = 0; i < cols; ++i)

@@ -157,23 +157,25 @@ else
 endif
 
 
-all: release-quat release-tensor release-json release-image release-llm release-llm-test
+all: release-quat release-tensor release-json release-image release-llm release-llm-test release-vision-test
 
-test: release-quat release-tensor release-json release-image release-llm-test
+test: release-quat release-tensor release-json release-image release-llm-test release-vision-test
 	./bin/release/quat-testing
 	./bin/release/tensor-testing
 	./bin/release/json-testing
 	./bin/release/image-testing
 	./bin/release/llm-testing
+	./bin/release/vision-testing
 
 # Small NumPy fixtures only; no checkpoint downloads or PyTorch required.
-test-unit: release-quat release-tensor release-json release-image release-llm-test
+test-unit: release-quat release-tensor release-json release-image release-llm-test release-vision-test
 	$(PYTHON) tools/make_fixtures.py
 	./bin/release/quat-testing
 	./bin/release/tensor-testing
 	./bin/release/json-testing --unit
 	./bin/release/image-testing
 	./bin/release/llm-testing --unit
+	./bin/release/vision-testing
 
 debug-demo:
 	mkdir -p bin/debug
@@ -324,6 +326,14 @@ release-llm-test:
 	mkdir -p bin/release
 	echo "building llm tests release..."
 	$(CXX) $(CPPFLAGS) $(LDFLAGS) -std=$(CXXSTD) -Isrc -Iinclude -O3 -march=native -o bin/release/llm-testing src/llm-testing.cpp src/gpu/Stub.cpp -Werror -Wall $(CXXFLAGS) $(MAC_WARN_FLAGS)
+
+# images through a vision-language model, against transformers. The fixture
+# comes from: py tools/qwen35_vl_oracle.py (without it only the parts that
+# need no reference run)
+release-vision-test:
+	mkdir -p bin/release
+	echo "building vision tests release..."
+	$(CXX) $(CPPFLAGS) $(LDFLAGS) -std=$(CXXSTD) -Isrc -Iinclude -O3 -march=native -o bin/release/vision-testing src/vision-testing.cpp src/gpu/Stub.cpp -Werror -Wall $(CXXFLAGS) $(MAC_WARN_FLAGS)
 
 
 # ========================================================================= #

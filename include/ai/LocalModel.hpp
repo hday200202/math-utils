@@ -57,8 +57,10 @@
     low-rank kind of those, a per-layer hashed n-gram embedding whose table
     stays on disk, and an indexer in front of ordinary attention.
 
-    NOT covered: state-space blocks, and multimodal towers - a multimodal
-    checkpoint loads as its text model, with the vision weights read past.
+    NOT covered: state-space blocks. A multimodal checkpoint loads here as
+    its text model, with the vision weights read past; Vision.hpp reads the
+    Qwen3.5 / Qwen4 vision tower on its own and feeds images in through
+    LocalSplice, with the M-RoPE positions this model already rotates by.
 */
 
 namespace ai {
@@ -351,6 +353,8 @@ inline ArchSpec qwen35Spec(const std::string& type) {
     s.attnOutputGate = true;
     s.normWeightOffset = 1.0f;
     s.prefixCandidates = {"model.", "model.language_model."};
+    /* a multimodal checkpoint's vision tower is VisionTower's to read */
+    s.skipPrefixes = {"model.visual.", "visual."};
 
     s.names.qNorm = "model.layers.{L}.self_attn.q_norm.weight";
     s.names.kNorm = "model.layers.{L}.self_attn.k_norm.weight";
@@ -738,6 +742,16 @@ struct LocalConfig {
     */
     float  partialRotary = 1.0f;
     std::vector<float> rotaryFrequencies;
+
+    /*
+        Multimodal RoPE. A vision-language model gives every token three
+        positions - time, height, width - and each rotary frequency follows
+        one of them: ropeAxis[j] is 0, 1 or 2. For text all three are the
+        same number, so this changes nothing until an image is in the
+        sequence; then an image token's height and width positions are its
+        row and column in the image. Empty when the model has no M-RoPE.
+    */
+    std::vector<uint8_t> ropeAxis;
     std::vector<size_t> attentionWindows;
     std::string error;
 
@@ -912,12 +926,14 @@ struct LocalConfig {
             the top level, so look there before falling back
         */
         const files::json::Value& rope = c["rope_parameters"];
+        /* the nested value wins where both are given, as it does in the
+           reference: a config written by transformers can carry a stale
+           top-level default beside the one rope_parameters actually uses */
+        partialRotary = static_cast<float>(c["partial_rotary_factor"].asDouble(1.0));
         if (rope.isObject()) {
             ropeTheta = static_cast<float>(rope["rope_theta"].asDouble(ropeTheta));
-            partialRotary = static_cast<float>(rope["partial_rotary_factor"].asDouble(1.0));
+            partialRotary = static_cast<float>(rope["partial_rotary_factor"].asDouble(partialRotary));
         }
-        partialRotary = static_cast<float>(
-            c["partial_rotary_factor"].asDouble(partialRotary));
 
         // Resolve static RoPE frequencies once, shared by CPU and Metal.
         // Unknown scaling is rejected rather than silently changing positions.
@@ -951,6 +967,39 @@ struct LocalConfig {
                 }
             }
             rotaryFrequencies[j] = frequency;
+        }
+
+        /*
+            mrope_section counts frequencies per axis. Interleaved (Qwen3-VL
+            and after) deals them out t, h, w, t, h, w ... until the h and w
+            shares run out, the rest going to t; otherwise (Qwen2-VL) each
+            axis takes one contiguous run. Both are what the reference's
+            recomposition does to its cos and sin tables.
+        */
+        ropeAxis.clear();
+        const auto& section = scaling["mrope_section"];
+        if (section.isArray() && section.array.size() == 3) {
+            const size_t sec[3] = {section.array[0].asSize(0), section.array[1].asSize(0),
+                                   section.array[2].asSize(0)};
+            /* absent means interleaved: every model here that has M-RoPE
+               is Qwen3.5 or later, whose reference interleaves regardless.
+               Interleaving reads only the h and w counts - whatever is left
+               is t - so only the contiguous layout has a total to check */
+            const bool interleaved = scaling["mrope_interleaved"].asBool(true);
+            if (!interleaved && sec[0] + sec[1] + sec[2] != rotaryFrequencies.size()) {
+                error = "mrope_section does not add up to the rotary frequencies";
+                return false;
+            }
+            ropeAxis.assign(rotaryFrequencies.size(), 0);
+            if (interleaved) {
+                for (size_t j = 0; j < ropeAxis.size(); ++j) {
+                    if (j % 3 == 1 && j < 3 * sec[1]) ropeAxis[j] = 1;
+                    else if (j % 3 == 2 && j < 3 * sec[2]) ropeAxis[j] = 2;
+                }
+            } else {
+                for (size_t j = sec[0]; j < sec[0] + sec[1]; ++j) ropeAxis[j] = 1;
+                for (size_t j = sec[0] + sec[1]; j < ropeAxis.size(); ++j) ropeAxis[j] = 2;
+            }
         }
         attentionWindows.assign(nLayer, 0);
         const size_t window = c["sliding_window"].asSize(0);
@@ -1503,13 +1552,32 @@ struct LocalCache {
     std::vector<size_t>             tokens;
     std::vector<std::vector<float>> pleWindow;   // [layer][(kernel-1)*dilation * S*hidden]
 
+    /*
+        The rotary position of every slot, as (time, height, width). A slot
+        is where a token sits in the cache; its position is what RoPE rotates
+        it by, and once an image is in the sequence the two part company:
+        the image's tokens share a time position and take their row and
+        column for the other two, and the text after it carries on from
+        past the image's largest position rather than from its slot.
+        ropeShift is that difference for the text that follows, so a token
+        appended with no positions given sits at (slot + ropeShift) on all
+        three axes. Kept per slot because Qwen4's indexer rotates a whole
+        group's compressed key by its FIRST token's position, long after.
+    */
+    std::vector<int32_t>            ropePositions;  // [capacity][3]
+    long long                       ropeShift = 0;
+
+    const int32_t* ropeAt(size_t slot) const { return &ropePositions[slot * 3]; }
+
     size_t length = 0, capacity = 0;
     size_t releasedWidth = 0; // CPU KV storage released while the GPU owns history
 
     LocalCache() = default;
     LocalCache(const LocalCache& other) : keys(other.keys), values(other.values),
         recurrent(other.recurrent), convWindow(other.convWindow), indexKeys(other.indexKeys),
-        indexGates(other.indexGates), poolKeys(other.poolKeys), length(other.length), capacity(other.capacity), releasedWidth(other.releasedWidth) {
+        indexGates(other.indexGates), poolKeys(other.poolKeys), tokens(other.tokens),
+        pleWindow(other.pleWindow), ropePositions(other.ropePositions), ropeShift(other.ropeShift),
+        length(other.length), capacity(other.capacity), releasedWidth(other.releasedWidth) {
         if (other.device) readDevice(other.device.get());
     }
     LocalCache& operator=(const LocalCache& other) {
@@ -1555,6 +1623,8 @@ struct LocalCache {
         poolKeys.assign(cfg.nLayer, {});
         pleWindow.assign(cfg.nLayer, {});
         tokens.assign(cfg.hasPLE() ? maxSeq : 0, 0);
+        ropePositions.assign(maxSeq * 3, 0);
+        ropeShift = 0;
 
         for (size_t l = 0; l < cfg.nLayer; ++l) {
             if (l < cfg.pleIndex.size() && cfg.pleIndex[l] >= 0)
@@ -1588,6 +1658,7 @@ struct LocalCache {
         device.reset();
         ensureHost(); deviceOwner = nullptr; deviceDisabled = false;
         length = 0;
+        ropeShift = 0;
         for (auto& r : recurrent) std::fill(r.begin(), r.end(), 0.0f);
         for (auto& c : convWindow) std::fill(c.begin(), c.end(), 0.0f);
         for (auto& p : pleWindow) std::fill(p.begin(), p.end(), 0.0f);
@@ -1699,6 +1770,24 @@ struct LocalProfile {
     std::array<size_t, Count> calls{};
     void reset() { seconds.fill(0); calls.fill(0); }
 };
+
+/*
+    LocalSplice:
+    - what a forward pass takes besides token ids when some of its tokens are
+      not text. An image goes into a prompt as a run of placeholder tokens,
+      and each of those has its embedding REPLACED by one row the vision
+      tower produced: rows[t] stands in for the embedding of token t wherever
+      take[t] is set, and the id is still what the per-layer embedding hashes.
+    - positions gives each token its rotary (time, height, width) position.
+      Left null, a token sits at its slot plus the cache's ropeShift on all
+      three axes, which for plain text is simply its slot
+*/
+struct LocalSplice {
+    const float*   rows      = nullptr;     // [count][hidden]
+    const uint8_t* take      = nullptr;     // [count]
+    const int32_t* positions = nullptr;     // [count][3]
+};
+
 
 struct LocalModel {
     mutable LocalProfile profile;
@@ -2827,12 +2916,32 @@ struct LocalModel {
 
         P->rowsPerShard = P->tables[0].info.shape.size() == 2 ? P->tables[0].info.shape[0] : 0;
         P->headDim      = P->tables[0].info.shape.size() == 2 ? P->tables[0].info.shape[1] : 0;
+        const std::string dtype = P->tables[0].info.dtype;
         for (const ModelWeights::DiskTensor& t : P->tables)
-            if (t.info.shape.size() != 2 || t.info.shape[1] != P->headDim
-                || (t.info.dtype != "BF16" && t.info.dtype != "F32")) {
+            if (t.info.shape.size() != 2 || t.info.shape[1] != P->headDim || t.info.dtype != dtype
+                || (dtype != "BF16" && dtype != "F32" && dtype != "F8_E4M3")) {
                 error = "n-gram table shards disagree in shape or type" + where;
                 return false;
             }
+        /*
+            An FP8 table - the shards together - carries ONE scale, stored
+            beside them as ngram_embedding.weight_scale (or _scale_inv, as
+            the block-scaled matrices name theirs; both multiply). Checked
+            against the bfloat16 release of the same model: codes times this
+            scale give its rows to FP8 precision
+        */
+        if (dtype == "F8_E4M3") {
+            const std::string base = named(spec.names.pleTable, i);
+            const ModelWeights::DiskTensor* s = weights.diskTensor(base + "_scale");
+            if (!s) s = weights.diskTensor(base + "_scale_inv");
+            float scale = 0.0f;
+            if (!s || s->info.numel() != 1 || !weights.readRow(*s, 0, &scale) || !std::isfinite(scale) || scale <= 0) {
+                error = "FP8 n-gram table without a usable weight_scale" + where;
+                return false;
+            }
+            for (ModelWeights::DiskTensor& t : P->tables) t.scale = scale;
+        }
+
         if (P->headDim * cfg.ngramHeads() != cfg.pleDim) {
             error = "n-gram rows are " + std::to_string(P->headDim) + " wide, expected "
                   + std::to_string(cfg.pleDim / cfg.ngramHeads()) + where;
@@ -3303,6 +3412,37 @@ struct LocalModel {
 
 
     /*
+        ropeAngles(at, rot, cs, sn) and rotateHead(x, half, cs, sn):
+        - the cosines and sines for one token at rotary position `at`
+          (time, height, width), then one head rotated by them, pairing
+          dimension j with j + rot/2. Each frequency reads the axis ropeAxis
+          gives it, or the time axis when the model has no M-RoPE - for text
+          the three are equal and this is ordinary RoPE exactly.
+        - a rotation narrower than the model's own (an indexer head shorter
+          than the rotary width) works out its frequencies over its own
+          span, as ropeRow does
+    */
+    void ropeAngles(const int32_t* at, size_t rot, float* cs, float* sn) const {
+        const bool own = rot == cfg.rotaryDims() && cfg.rotaryFrequencies.size() == rot / 2;
+        for (size_t j = 0; j < rot / 2; ++j) {
+            const float frequency = own ? cfg.rotaryFrequencies[j]
+                : 1.0f / std::pow(cfg.ropeTheta, float(2 * j) / float(rot));
+            const size_t axis = own && j < cfg.ropeAxis.size() ? cfg.ropeAxis[j] : 0;
+            const float angle = float(at[axis]) * frequency;
+            cs[j] = std::cos(angle);
+            sn[j] = std::sin(angle);
+        }
+    }
+
+    static void rotateHead(float* x, size_t half, const float* cs, const float* sn) {
+        for (size_t j = 0; j < half; ++j) {
+            const float a = x[j], b = x[j + half];
+            x[j] = a * cs[j] - b * sn[j];
+            x[j + half] = b * cs[j] + a * sn[j];
+        }
+    }
+
+    /*
         indexKeysFor(h, L, layer, count, startPos, cache, queries):
         - Qwen4's indexer, the part that runs once per token. One projection
           gives every index head's query and one shared index key. The
@@ -3321,15 +3461,17 @@ struct LocalModel {
         queries.assign(count * IH * ID, 0.0f);
         float* raw  = cache.indexKeys[layer].data();
         float* pool = cache.poolKeys[layer].data();
+        std::vector<float> cs(rot / 2), sn(rot / 2);
 
         for (size_t t = 0; t < count; ++t) {
             const size_t pos = startPos + t;
             const float* row = &qk[t * (IH + 1) * ID];
 
+            ropeAngles(cache.ropeAt(pos), rot, cs.data(), sn.data());
             for (size_t head = 0; head < IH; ++head) {
                 float* qh = &queries[(t * IH + head) * ID];
                 rmsNormRow(row + head * ID, L.qsaQNorm.ptr, qh, ID, cfg.normEps, 1.0f);
-                ropeRow(qh, 1, ID, pos, cfg.ropeTheta, rot);
+                rotateHead(qh, rot / 2, cs.data(), sn.data());
             }
             std::copy(row + IH * ID, row + (IH + 1) * ID, raw + pos * ID);
 
@@ -3341,7 +3483,8 @@ struct LocalModel {
                     for (size_t d = 0; d < ID; ++d) into[d] += raw[j * ID + d];
                 for (size_t d = 0; d < ID; ++d) into[d] /= static_cast<float>(C);
                 rmsNormRow(into, L.qsaKNorm.ptr, into, ID, cfg.normEps, 1.0f);
-                ropeRow(into, 1, ID, group * C, cfg.ropeTheta, rot);
+                ropeAngles(cache.ropeAt(group * C), rot, cs.data(), sn.data());
+                rotateHead(into, rot / 2, cs.data(), sn.data());
             }
         }
     }
@@ -3445,21 +3588,13 @@ struct LocalModel {
            head is rotated on its own rather than as one contiguous run */
         if (spec.pos == PosKind::RoPE) {
             const size_t rot = cfg.rotaryDims(), half = rot / 2;
+            std::vector<float> cs(half), sn(half);
             for (size_t t = 0; t < count; ++t) {
-                for (size_t j = 0; j < half; ++j) {
-                    const float frequency = cfg.rotaryFrequencies.empty()
-                        ? 1.0f / std::pow(cfg.ropeTheta, float(2 * j) / float(rot)) : cfg.rotaryFrequencies[j];
-                    const float angle = float(startPos + t) * frequency;
-                    const float cs = std::cos(angle), sn = std::sin(angle);
-                    const auto rotate = [&](float* x) {
-                        const float a = x[j], b = x[j + half];
-                        x[j] = a * cs - b * sn; x[j + half] = b * cs + a * sn;
-                    };
-                    for (size_t head = 0; head < cfg.nHead; ++head)
-                        rotate(&q[t * cfg.nHead * qStride + head * qStride]);
-                    for (size_t head = 0; head < cfg.nKVHead; ++head)
-                        rotate(&k[t * KW + head * D]);
-                }
+                ropeAngles(cache.ropeAt(startPos + t), rot, cs.data(), sn.data());
+                for (size_t head = 0; head < cfg.nHead; ++head)
+                    rotateHead(&q[t * cfg.nHead * qStride + head * qStride], half, cs.data(), sn.data());
+                for (size_t head = 0; head < cfg.nKVHead; ++head)
+                    rotateHead(&k[t * KW + head * D], half, cs.data(), sn.data());
             }
             if (trace) {
                 traceQ(tag + "qrope");
@@ -4675,7 +4810,8 @@ struct LocalModel {
     }
 
     void forward(const size_t* ids, size_t count, size_t startPos,
-                 LocalCache& cache, float* logitsOut, LocalTrace* trace = nullptr) const {
+                 LocalCache& cache, float* logitsOut, LocalTrace* trace = nullptr,
+                 const LocalSplice* splice = nullptr) const {
         using ProfileClock = std::chrono::steady_clock;
         auto stamp = profile.enabled ? ProfileClock::now() : ProfileClock::time_point{};
         const auto mark = [&](LocalProfile::Stage stage) {
@@ -4685,7 +4821,20 @@ struct LocalModel {
             ++profile.calls[stage]; stamp = now;
         };
         const size_t H = cfg.hidden;
-        if (count == 1 && !trace && lmHead.onDevice()) {
+
+        /* every slot's rotary position, written before anything rotates by it */
+        if (cache.ropePositions.size() < (startPos + count) * 3)
+            cache.ropePositions.resize((startPos + count) * 3, 0);
+        for (size_t t = 0; t < count; ++t) {
+            int32_t* at = &cache.ropePositions[(startPos + t) * 3];
+            if (splice && splice->positions)
+                std::copy(splice->positions + t * 3, splice->positions + t * 3 + 3, at);
+            else
+                at[0] = at[1] = at[2] = static_cast<int32_t>(static_cast<long long>(startPos + t) + cache.ropeShift);
+        }
+
+        /* the resident decoder rotates by slot and knows nothing of either */
+        if (count == 1 && !trace && lmHead.onDevice() && !splice && cache.ropeShift == 0) {
             std::vector<float> embedding(H);
             widenRow(embed, ids[0], embedding.data(), H);
             if (residentDecode(embedding.data(), cache, startPos, logitsOut)) { mark(LocalProfile::Resident); return; }
@@ -4719,7 +4868,10 @@ struct LocalModel {
         /* every stream starts as the same embedding */
         for (size_t t = 0; t < count; ++t) {
             float* first = &x[t * S * H];
-            widenRow(embed, ids[t], first, H);
+            if (splice && splice->rows && splice->take && splice->take[t])
+                std::copy(splice->rows + t * H, splice->rows + (t + 1) * H, first);
+            else
+                widenRow(embed, ids[t], first, H);
             for (size_t n = 1; n < S; ++n) std::copy(first, first + H, first + n * H);
         }
 

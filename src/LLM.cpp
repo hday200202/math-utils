@@ -13,6 +13,7 @@
 #include "../include/platform/Memory.hpp"
 #include "../include/ai/Cores.hpp"
 #include "../include/ai/LocalModel.hpp"
+#include "../include/ai/Vision.hpp"
 
 /*
     Interactive local LLM, CPU, from scratch.
@@ -34,6 +35,7 @@
         /raw       stop wrapping input in the chat template
         /chat      go back to the chat template
         /stats     show the last timings
+        /image P   attach the image at P to the next message (a vision model)
         /quit      exit
 */
 
@@ -90,7 +92,7 @@ static void usage() {
         << "usage: LLM <model-dir> [--tokens N] [--temp F] [--topk N]\n"
         << "           [--seed N] [--ctx N] [--raw] [--force] [--q8|--q4|--q3|--q2] [--prompt TEXT]\n"
         << "           [--system TEXT] [--no-system] [--effort low|medium|xhigh]\n"
-        << "           [--random [EPS]]\n"
+        << "           [--random [EPS]] [--image PATH]... [--image-pixels N]\n"
         << "                        with no EPS, run the topology with invented weights,\n"
         << "                        reading no payload at all. With EPS in (0, 1], keep\n"
         << "                        the trained weights and offset each one by a uniform\n"
@@ -115,6 +117,15 @@ static void usage() {
         << "  --q3 / --q2  3 or 2 bits for the MLP / experts, q4 for everything\n"
         << "               else. Noticeably less accurate; q2 especially is a\n"
         << "               last resort for a model that will not fit otherwise.\n"
+        << "  --image P    attach the image at P to the first message. Repeat it for\n"
+        << "               more than one; in the chat, /image P does the same for the\n"
+        << "               next message. Needs a vision-language checkpoint (Qwen3.5,\n"
+        << "               Qwen4); the vision tower loads the first time it is used.\n"
+        << "  --image-pixels N  the most pixels an image is resized to before the\n"
+        << "               vision tower sees it (default 1048576, a megapixel). The\n"
+        << "               tower runs on the CPU and its cost grows faster than the\n"
+        << "               area - a megapixel is about 20s - and an image becomes\n"
+        << "               one token per 32x32 pixels of what is left.\n"
         << "  --load-only  load and report timings, then exit before allocating a KV cache.\n"
         << "  --profile    print loading and per-stage prompt/decode timings.\n"
         << "  --cores C    worker CPU list (hard pinning on Linux/Windows): a list such\n"
@@ -239,6 +250,8 @@ int main(int argc, char** argv) {
     std::string systemPrompt = DEFAULT_SYSTEM;
     std::string effort;            // empty = do not think at all
     std::string coresSpec = "auto";
+    std::vector<std::string> pendingImages;     // attached to the next message
+    size_t imagePixels = size_t(1) << 20;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -282,6 +295,8 @@ int main(int argc, char** argv) {
         else if (arg == "--profile")            { profileRun = true; }
         else if (arg == "--gpu")                { useGpu = true; }
         else if (arg == "--vram"   && hasNext)  { useGpu = true; vramCapGB = std::strtod(argv[++i], nullptr); }
+        else if (arg == "--image"  && hasNext)  { pendingImages.push_back(argv[++i]); }
+        else if (arg == "--image-pixels" && hasNext) { imagePixels = std::strtoull(argv[++i], nullptr, 10); }
         else if (!arg.empty() && arg[0] != '-' && modelDir.empty()) { modelDir = arg; }
         else { std::cout << "unknown option: " << arg << "\n"; usage(); return 1; }
     }
@@ -680,9 +695,68 @@ int main(int argc, char** argv) {
         - the cache carries across turns, so a follow-up only pays for its own
           tokens rather than reprocessing the conversation
     */
+    /*
+        The vision tower is read the first time an image is attached rather
+        than at start: it is a few hundred megabytes that a text-only
+        session never needs, and most sessions are text-only
+    */
+    ai::VisionTower tower;
+    bool towerTried = false;
+    const auto ensureTower = [&]() -> bool {
+        if (tower.loaded()) return true;
+        if (towerTried) return false;
+        towerTried = true;
+        const clock::time_point begin = clock::now();
+        if (!tower.load(modelDir)) {
+            std::cout << "(images are not available: " << tower.error << ")" << std::endl;
+            return false;
+        }
+        if (imagePixels) tower.cfg.maxPixels = std::min(tower.cfg.maxPixels, imagePixels);
+        tower.cfg.minPixels = std::min(tower.cfg.minPixels, tower.cfg.maxPixels);
+        std::cout << "(vision tower: " << tower.cfg.depth << " blocks, "
+                  << tower.residentBytes() / (1024 * 1024) << " MB, read in "
+                  << std::chrono::duration<double>(clock::now() - begin).count() << "s)" << std::endl;
+        return true;
+    };
+
     ai::LocalProfile promptProfile, decodeProfile;
     const auto run = [&](const std::string& userText) {
         if (useGpu) ai::gpu::resetCounters();
+
+        /*
+            Images queued for this message, each encoded into the rows that
+            will stand in for its pad tokens. They go ahead of the text, the
+            order the official template uses for an image and a question
+        */
+        std::vector<ai::VisionTower::Encoded> images;
+        std::vector<size_t> imageTokens;
+        std::string placeholders;
+        if (!pendingImages.empty()) {
+            const std::vector<std::string> paths = std::move(pendingImages);
+            pendingImages.clear();
+            if (!ensureTower()) return;
+            for (const std::string& path : paths) {
+                files::Image image;
+                if (!image.loadFromFile(path, 3)) {
+                    std::cout << "(could not read the image " << path << ")" << std::endl;
+                    return;
+                }
+                const clock::time_point begin = clock::now();
+                const ai::VisionInput in = tower.prepare(image);
+                if (!in.patchCount()) {
+                    std::cout << "(the image " << path << " is too thin to use)" << std::endl;
+                    return;
+                }
+                images.push_back(tower.encodeImage(in));
+                imageTokens.push_back(tower.tokenCount(in));
+                placeholders += ai::VisionTower::placeholder();
+                std::cout << "(" << path << ": " << image.getWidth() << "x" << image.getHeight()
+                          << " seen at " << in.gridW * tower.cfg.patch << "x" << in.gridH * tower.cfg.patch
+                          << ", " << imageTokens.back() << " tokens, encoded in "
+                          << std::chrono::duration<double>(clock::now() - begin).count() << "s)" << std::endl;
+            }
+        }
+
         /*
             Rendered here rather than by the caller because both the wrapper
             tokens and the system preamble belong to the START of a
@@ -694,24 +768,40 @@ int main(int argc, char** argv) {
         const auto build = [&] {
             const bool first = (cache.length == 0);
             const std::string text = chat
-                ? model.chatPrompt(userText, !effort.empty(),
+                ? model.chatPrompt(placeholders + userText, !effort.empty(),
                                    first ? systemPrompt : std::string(), first)
-                : userText;
-            return model.tokenizer.encode(text, first);
+                : placeholders + userText;
+            const std::vector<size_t> ids = model.tokenizer.encode(text, first);
+            return images.empty() ? ids : tower.expandPads(ids, imageTokens);
         };
 
         std::vector<size_t> ids = build();
-        if (ids.empty()) return;
+        if (ids.empty()) {
+            if (!images.empty())
+                std::cout << "(the message's image placeholders do not match its images)" << std::endl;
+            return;
+        }
 
         if (cache.length + ids.size() + 8 >= context) {
             std::cout << "(context full, resetting)" << std::endl;
             cache.reset();
             ids = build();
+            if (ids.size() + 8 >= context) {
+                std::cout << "(this message is " << ids.size() << " tokens, more than the "
+                          << context << "-token context holds; raise --ctx"
+                          << (images.empty() ? "" : " or lower --image-pixels") << ")" << std::endl;
+                return;
+            }
         }
 
         model.profile.reset();
         const clock::time_point prefillBegin = clock::now();
-        model.forward(ids.data(), ids.size(), cache.length, cache, logits.data());
+        if (images.empty()) {
+            model.forward(ids.data(), ids.size(), cache.length, cache, logits.data());
+        } else if (!tower.runPrompt(model, ids, cache, logits.data(), images)) {
+            std::cout << "(" << tower.error << ")" << std::endl;
+            return;
+        }
         lastPrefill = std::chrono::duration<double>(clock::now() - prefillBegin).count();
         lastPrompt = ids.size();
         promptProfile = model.profile; model.profile.reset();
@@ -770,7 +860,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "\ntype a prompt, or /quit to exit, /reset to clear, /raw or /chat "
-              << "to switch mode, /stats for timings\n" << std::endl;
+              << "to switch mode, /stats for timings, /image PATH to attach a picture\n" << std::endl;
 
     std::string line;
     while (true) {
@@ -783,6 +873,21 @@ int main(int argc, char** argv) {
         if (line == "/raw")   { chat = false; continue; }
         if (line == "/chat")  { chat = true;  continue; }
         if (line == "/stats") { stats(); continue; }
+        if (line.rfind("/image", 0) == 0) {
+            std::string path = line.substr(6);
+            path.erase(0, path.find_first_not_of(" \t"));
+            while (!path.empty() && (path.back() == ' ' || path.back() == '\t')) path.pop_back();
+            if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
+            if (path.empty()) {
+                std::cout << "(" << pendingImages.size() << " image(s) waiting for the next message)" << std::endl;
+            } else if (!std::filesystem::exists(path)) {
+                std::cout << "(no file at " << path << ")" << std::endl;
+            } else {
+                pendingImages.push_back(path);
+                std::cout << "(attached to your next message)" << std::endl;
+            }
+            continue;
+        }
 
         std::cout << std::endl;
         run(line);
