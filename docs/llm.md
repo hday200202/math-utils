@@ -17,10 +17,10 @@ compiled in, so one build runs every supported model.
 On macOS, install Xcode Command Line Tools (`xcode-select --install`) or
 Xcode, then use the same build command below. The default compiler is
 Apple Clang; it must support `-std=c++26` and libc++'s `<format>`.
-`CXX`, `CXXSTD`, `CPPFLAGS`, `CXXFLAGS` and `LDFLAGS` can be overridden.
+Extra compiler flags go through `CXXFLAGS`; `./build.sh help` lists the rest.
 
 ```
-make release-llm
+./build.sh llm
 ```
 
 On macOS, the build selects **Metal** when `xcrun metal` and `xcrun metallib`
@@ -29,7 +29,7 @@ GPU (M1 or newer). The shaders are compiled offline and embedded into the
 executable; there are no runtime shader files to install.
 
 ```
-make release-llm BACKEND=metal
+./build.sh llm --backend metal
 ./bin/release/llm models/qwen3-8b --q4 --gpu --ctx 1024
 ```
 
@@ -72,16 +72,15 @@ device, and is told no — the same path taken when a card is present but out of
 memory. One behaviour to reason about instead of two.
 
 ```
-make release-llm                   build the available backend; --gpu enables it
-make release-llm BACKEND=metal     Apple GPU backend
-make release-llm BACKEND=cpu       CPU-only build
-make release-llm BACKEND=hip       require the HIP backend
-make release-llm GPU=0              no-device build even where ROCm exists
-make release-llm GPU_ARCH=gfx1030   a card that is not RDNA3
-make release-llm HIPCC=/path/hipcc  ROCm somewhere other than /opt/rocm
+./build.sh llm                         build the available backend; --gpu enables it
+./build.sh llm --backend metal         Apple GPU backend
+./build.sh llm --cpu                   CPU-only build, even where ROCm exists
+./build.sh llm --backend hip           require the HIP backend
+./build.sh llm --arch gfx1030          a card the detection gets wrong
+HIPCC=/path/hipcc ./build.sh llm       ROCm somewhere the search does not look
 ```
 
-`GPU_ARCH` must match the card. `rocminfo | grep gfx` will tell you.
+`--arch` must match the card. `rocminfo | grep gfx` will tell you.
 
 Metal and HIP types stay inside `src/gpu/`. The model uses the shared C ABI
 and its plain C++ wrappers. CPU-only builds require no GPU SDK.
@@ -393,9 +392,9 @@ to stay resident, which `--q8` / `--q4` reduce. Try those before `--force`.
 ## Test suites
 
 ```
-make test-unit                  no model downloads; Python 3 + NumPy required
-make test                       architecture and model correctness
-make gpu-test                   GPU kernels, CPU/GPU agreement, quality
+./build.sh test-unit            no model downloads; Python 3 + NumPy required
+./build.sh test                 architecture and model correctness
+./build.sh gpu-test             GPU kernels, CPU/GPU agreement, quality
 ```
 
 GPU checks can also use a generated checkpoint with no model download:

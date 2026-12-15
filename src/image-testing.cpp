@@ -29,7 +29,7 @@ static void  countedFree(void* p) { if (p) --liveStbAllocations; std::free(p); }
     value distinct and predictable - into a temp folder, then loads them
     back through stb.
 
-        make release-image && ./bin/release/image-testing
+        ./build.sh image-testing && ./bin/release/image-testing
 // ========================================================================= */
 
 namespace fs = std::filesystem;

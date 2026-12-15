@@ -27,7 +27,7 @@
     ai::Tensor holds them; ai::kernels runs the matmuls across every core;
     ai::LocalModel is the model; math::random::Random samples.
 
-        make release-llm
+        ./build.sh llm
         ./bin/release/llm models/qwen3-8b
 
     Commands:

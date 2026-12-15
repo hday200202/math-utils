@@ -10,8 +10,8 @@ cannot establish a throughput gain on a dual-socket Xeon.
 Build on the machine that will run inference so `-march=native` targets its CPU:
 
 ```sh
-make release-llm BACKEND=cpu
-make release-llm-test BACKEND=cpu
+./build.sh llm --cpu
+./build.sh llm-testing --cpu
 ./bin/release/llm-testing --unit
 ```
 
@@ -90,7 +90,7 @@ remain. To compare the full-width path with the previous AVX2-width dot kernels
 on the same server:
 
 ```sh
-make release-llm BACKEND=cpu CPPFLAGS=-DAI_QUANT_AVX512=0
+CXXFLAGS=-DAI_QUANT_AVX512=0 ./build.sh llm --cpu
 ```
 
 Rebuild normally without that override to restore full-width dots. Physical

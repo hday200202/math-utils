@@ -28,7 +28,7 @@
       at this stage the activations still live in host memory and the
       answer is uncomfortable
 
-        make release-gpu-test
+        ./build.sh gpu-testing
         ./bin/release/gpu-testing
         ./bin/release/gpu-testing models/qwen3-0.6b
 // ========================================================================= */

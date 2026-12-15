@@ -16,7 +16,7 @@
     the model loader has a working front end, not just that the toy cases
     work.
 
-        make debug-json && ./bin/debug/json-testing
+        ./build.sh json-testing debug && ./bin/debug/json-testing
 // ========================================================================= */
 
 static constexpr const char* COLOR_GREEN = "\033[32m";

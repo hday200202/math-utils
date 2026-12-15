@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 
         py tools/gpt2_oracle.py  --prompt "The capital of France is" --dump out/oracle
         py tools/qwen3_oracle.py --ids 3838,374,279,6722,315,9625,30  --dump out/qwen-oracle
-        make release-llm-test && ./bin/release/llm-testing
+        ./build.sh llm-testing && ./bin/release/llm-testing
 // ========================================================================= */
 
 static constexpr const char* COLOR_GREEN = "\033[32m";

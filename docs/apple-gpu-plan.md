@@ -7,7 +7,7 @@ operations and shapes, not by model name.
 ## Build and run
 
 ```
-make release-llm BACKEND=metal
+./build.sh llm --backend metal
 ./bin/release/llm models/qwen3-8b --q4 --gpu --ctx 1024
 ```
 
@@ -125,8 +125,8 @@ attention remain on the CPU; prompt matmuls run on the tiled GPU kernel.
 ## Validation
 
 ```
-make test-unit
-make release-gpu-test
+./build.sh test-unit
+./build.sh gpu-testing
 python3 tools/make_gpu_fixture.py /tmp/math-utils-gpu-fixture
 ./bin/release/gpu-testing /tmp/math-utils-gpu-fixture
 ./bin/release/gpu-testing --resident-only models/qwen3-8b

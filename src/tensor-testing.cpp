@@ -19,7 +19,7 @@
     mental model that produced the bug agrees with the bug.
 
     Run from the repo root so the fixture paths resolve:
-        make debug-tensor && ./bin/debug/tensor-testing
+        ./build.sh tensor-testing debug && ./bin/debug/tensor-testing
 // ========================================================================= */
 
 static constexpr const char* COLOR_GREEN = "\033[32m";
